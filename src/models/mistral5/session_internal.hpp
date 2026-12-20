@@ -65,6 +65,7 @@ struct Work {
     void* exq = nullptr;
     unsigned long long* ex_ptr = nullptr;
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+    void* ex_sort = nullptr;
     void* ex_scr = nullptr;
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
     int64_t score_cap = 0;

@@ -151,6 +151,11 @@ void peer_take(const PeerChain& c, void* stream);
 void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
                  const int32_t* n_groups, int pairs, int width, void* stream);
 
+/// Gather prompt rows into FP16, or apply the capped squared ReLU when tok is null.
+void expert_half(const float* x, const int32_t* tok, uint16_t* out, int rows, int width, float cap, void* stream);
+void expert_scatter(const float* x, const int32_t* dst, float* out, int rows, int width, void* stream);
+void local_expert_ids(const int32_t* ids, const unsigned long long* tab, int32_t* local, int count, void* st);
+
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).

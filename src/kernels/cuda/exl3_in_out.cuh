@@ -108,6 +108,28 @@ __global__ void __launch_bounds__(kHad) exl3_mid_kernel(const unsigned long long
                    vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit);
 }
 
+// Gateless relu2 middle stage. The four-vector layout is [suh_u, svh_u, suh_d, svh_d].
+__global__ void __launch_bounds__(kHad) exl3_mid_gateless_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                  const int32_t* __restrict__ grp_start,
+                                                                  const int32_t* __restrict__ n_groups,
+                                                                  const float* __restrict__ up, ActRef down,
+                                                                  const uint32_t* __restrict__ grp_vec_off,
+                                                                  int n_in, int n_out, long long cap, float cap_relu) {
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int i = (int) blockIdx.x * kHad + (int) threadIdx.x;
+    const size_t vo = (size_t) grp_vec_off[g];
+    const __half* vec = (const __half*) (grp_ptr[g] + vo);
+    const float u = fwht128(up[(size_t) e * n_out + i], sm, threadIdx.x) * __half2float(vec[n_in + i]);
+    const float y = cap_relu > 0.f ? cap_relu * tanhf(u / cap_relu) : u;
+    const float h = y > 0.f ? y * y : 0.f;
+    const float v = fwht128(h * __half2float(vec[n_in + n_out + i]), sm, threadIdx.x);
+    split128(v, smax, down, (size_t) e, n_out, (int) blockIdx.x, threadIdx.x);
+}
+
 __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -148,6 +170,24 @@ __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, ent_dst, dn, out,
                    vec_off, grp_vec_off, n_embd, n_ff);
+}
+
+__global__ void __launch_bounds__(kHad) exl3_out_gateless_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                  const int32_t* __restrict__ grp_start,
+                                                                  const int32_t* __restrict__ n_groups,
+                                                                  const int32_t* __restrict__ ent_dst,
+                                                                  const float* __restrict__ down, float* __restrict__ out,
+                                                                  const uint32_t* __restrict__ grp_vec_off, int n_in,
+                                                                  int n_out) {
+    __shared__ float sm[kHad];
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int i = (int) blockIdx.x * kHad + (int) threadIdx.x;
+    const size_t vo = (size_t) grp_vec_off[g];
+    const __half* vec = (const __half*) (grp_ptr[g] + vo);
+    const __half* svh = vec + n_in + 2 * n_out;
+    out[(size_t) ent_dst[e] * n_in + i] = fwht128(down[(size_t) e * n_in + i], sm, threadIdx.x) * __half2float(svh[i]);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_out_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,

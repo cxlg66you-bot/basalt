@@ -37,6 +37,40 @@ bool exl3_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff
            n_embd % kHad == 0 && n_ff % kHad == 0 && n_embd / kHad <= 65535 && n_ff / kHad <= 65535;
 }
 
+bool exl3_expert_gateless_supported(int gu_type, int d_type, int64_t n_in, int64_t n_out) noexcept {
+    return cpu::exl3_supported(gu_type) && cpu::exl3_supported(d_type) && n_in > 0 && n_out > 0 &&
+           n_in % kHad == 0 && n_out % kHad == 0 && n_in / kHad <= 65535 && n_out / kHad <= 65535;
+}
+
+NativeExpertLayout exl3_expert_gateless_layout(int gu_type, int d_type, int64_t n_in, int64_t n_out) {
+    if (!exl3_expert_gateless_supported(gu_type, d_type, n_in, n_out)) {
+        basalt::log::error("basalt", "exl3_expert_gateless_layout: unsupported types %d / %d at %lld x %lld",
+                           gu_type, d_type, (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    NativeExpertLayout L{};
+    L.gu_type = gu_type;
+    L.up_type = gu_type;
+    L.d_type = d_type;
+    L.n_embd = n_in;
+    L.n_ff = n_out;
+    L.gu_row = cpu::exl3_matrix_bytes(gu_type, n_in, 1);
+    L.up_row = L.gu_row;
+    L.d_row = cpu::exl3_matrix_bytes(d_type, n_out, 1);
+    L.up_off = 0;
+    L.down_off = (size_t) n_out * L.up_row;
+    L.bytes = cpu::exl3_gateless_blob_bytes(gu_type, d_type, n_in, n_out);
+    return L;
+}
+
+size_t exl3_expert_gateless_scratch_bytes(int64_t cap, int64_t n_in, int64_t n_out) {
+    if (cap <= 0 || !exl3_expert_gateless_supported(cpu::kExl3TypeBase + 4, cpu::kExl3TypeBase + 4, n_in, n_out))
+        return 0;
+    const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
+    auto split = [&](size_t rows, int64_t n) { return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f); };
+    return split(c, n_in) + al256(c * (size_t) n_out * f) + split(c, n_out) + al256(c * (size_t) n_in * f);
+}
+
 NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     NativeExpertLayout L;
     L.gu_type = gu_type;
@@ -202,6 +236,60 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     check("exl3_expert_grouped_v8");
 }
 
+void exl3_expert_grouped_gateless_v8(int64_t n_in, int64_t n_out, const unsigned long long* grp_ptr,
+                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                     const int32_t* ent_tok, const uint32_t* grp_vec_off, const uint32_t* grp_down_off,
+                                     const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
+                                     const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
+                                     int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
+                                     float relu2_cap) {
+    if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
+    if (n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0 || cap_entries > 65535) {
+        basalt::log::error("basalt", "exl3_expert_grouped_gateless_v8: bad geometry");
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t c = (size_t) cap_entries;
+    uint8_t* p = (uint8_t*) scratch;
+    auto split = [&](size_t rows, int n) {
+        ActRef r;
+        r.hi = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) p; p += al256(rows * (size_t) n * sizeof(__half));
+        r.inv = (float*) p; p += al256(rows * (size_t) (n / kHad) * sizeof(float));
+        return r;
+    };
+    const ActRef xa = split(c, (int) n_in);
+    float* up = (float*) p; p += al256(c * (size_t) n_out * sizeof(float));
+    const ActRef ha = split(c, (int) n_out);
+    float* down = (float*) p;
+    const unsigned ce = (unsigned) cap_entries;
+    exl3_in_kernel<<<dim3((unsigned) (n_in / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, 0,
+                                                                      grp_vec_off, (int) n_in, (int) n_out,
+                                                                      (long long) cap_entries);
+    for (int bi = 0; bi < n_gu_buckets; ++bi) {
+        const Exl3RateBucket& b = gu_buckets[bi];
+        if (b.count <= 0) continue;
+        RowsArgs a{grp_ptr, grp_start, n_groups, xa, up, 0, 0, (long long) cap_entries, 1, (int) n_in, (int) n_out,
+                   gu_grp_idx + b.off, nullptr, b.count};
+        launch_rows(cpu::exl3_k2(b.type), dim3((unsigned) (n_out / 16), (unsigned) b.count), s, a);
+    }
+    exl3_mid_gateless_kernel<<<dim3((unsigned) (n_out / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, up,
+                                                                                  ha, grp_vec_off, (int) n_in,
+                                                                                  (int) n_out, (long long) cap_entries,
+                                                                                  relu2_cap);
+    for (int bi = 0; bi < n_d_buckets; ++bi) {
+        const Exl3RateBucket& b = d_buckets[bi];
+        if (b.count <= 0) continue;
+        RowsArgs a{grp_ptr, grp_start, n_groups, ha, down, 0, 0, (long long) cap_entries, 1, (int) n_out, (int) n_in,
+                   d_grp_idx + b.off, grp_down_off, b.count};
+        launch_rows(cpu::exl3_k2(b.type), dim3((unsigned) (n_in / 16), (unsigned) b.count), s, a);
+    }
+    exl3_out_gateless_kernel<<<dim3((unsigned) (n_in / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                                  down, out, grp_vec_off, (int) n_in,
+                                                                                  (int) n_out);
+    check("exl3_expert_grouped_gateless_v8");
+}
+
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     if (!cpu::stq_pair_supported(gu_type) || !cpu::stq_pair_supported(d_type) ||
         !exl3_expert_supported(gu_type, d_type, n_embd, n_ff)) {
@@ -338,6 +426,33 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off,
+                               size_t svh_off, const void* const* blobs, uint16_t* const* dst, int n, void* stream) {
+    if (n <= 0) return;
+    if (!cpu::exl3_supported(type) || n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0) {
+        basalt::log::error("basalt", "exl3_dequant_mat_f16_multi: unsupported type %d or geometry %lld x %lld", type,
+                           (long long) n_in, (long long) n_out);
+        std::exit(1);
+    }
+    for (int base = 0; base < n; base += kDqBatch) {
+      const int nb = std::min(kDqBatch, n - base);
+      DqArgs a{};
+      for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[base + i];
+        DqMat& M = a.m[i];
+        M.w = (const uint32_t*) (b + mat_off);
+        M.suh = (const __half*) (b + suh_off);
+        M.svh = (const __half*) (b + svh_off);
+        M.dst = dst[base + i];
+        M.n_in = (int) n_in;
+        M.n_out = (int) n_out;
+        M.row_mul = 1;
+        M.row_add = 0;
+      }
+      dequant_matrices(type, a, nb, (cudaStream_t) stream);
+    }
 }
 
 }  // namespace basalt::kernels

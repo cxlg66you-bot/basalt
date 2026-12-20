@@ -21,6 +21,10 @@ target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec en
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  add_executable(mistral5_pack_test src/models/mistral5/pack_test.cpp src/models/mistral5/pack.cpp)
+  target_include_directories(mistral5_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mistral5_pack_test PRIVATE model_file kernels_cpu artifact warnings)
+  basalt_cpu_test(NAME mistral5_pack_test COMMAND mistral5_pack_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

@@ -17,6 +17,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -477,6 +478,33 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     for (const ExpertLayer& e : pack_.experts) {
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
+        Rates& rates = rates_.emplace_back();
+        if (!basalt::kernels::cpu::exl3_supported(e.gu_type)) continue;
+        pack_.geo.exl3 = true;
+        // Keep groups indexed by expert, even when empty. Graph replay can change routes without rebuilding buckets.
+        const int n = g.n_expert;
+        std::vector<int32_t> table(1 + 4 * n);
+        table[0] = n;
+        for (int down = 0; down < 2; ++down) {
+            auto& buckets = down ? rates.down : rates.up;
+            int at = 0;
+            for (int type = basalt::kernels::cpu::kExl3TypeBase + 2; type <= basalt::kernels::cpu::kExl3TypeBase + 16; ++type) {
+                const int start = at;
+                for (int i = 0; i < n; ++i)
+                    if ((down ? e.d_type_of(i) : e.gu_type_of(i)) == type) table[1 + down * n + at++] = i;
+                if (at > start) buckets.push_back({type, start, at - start, 0});
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            const auto layout = basalt::kernels::exl3_expert_gateless_layout(e.gu_type_of(i), e.d_type_of(i), g.n_latent, g.n_ff_exp);
+            table[1 + 2 * n + i] = (int32_t) (layout.bytes - basalt::kernels::cpu::exl3_gateless_vec_bytes(g.n_latent, g.n_ff_exp));
+            table[1 + 3 * n + i] = (int32_t) layout.down_off;
+        }
+        const size_t bytes = table.size() * sizeof(int32_t);
+        auto* device = (int32_t*) device_buf(bytes);
+        if (!device || cudaMemcpy(device, table.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("cannot upload EXL3 expert rates");
+        rates.table = device;
     }
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
@@ -570,10 +598,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
-
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
@@ -627,7 +651,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
@@ -659,7 +683,14 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
         lay.relu2 = g.clamp;
-        s.layers.push_back(lay);
+        if (el.has_per_expert()) {
+            lay.expert_gu_type = el.expert_gu_type;
+            lay.expert_up_type = el.expert_up_type;
+            lay.expert_d_type = el.expert_d_type;
+            lay.expert_offset = el.expert_off;
+            lay.expert_bytes = el.expert_bytes;
+        }
+        s.layers.push_back(std::move(lay));
     }
     s.path = req.paths.front();
     s.fd = fd_;
@@ -677,8 +708,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
     s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
+    // The peer runs one format across its layers. Keep every off-card home CPU-accessible for mixed packs.
+    if (s.gpus.cards.size() > 1 && g.exl3) {
+        basalt::log::warn(s.area.c_str(), "EXL3 experts disable peer execution, using the main GPU and CPU");
+        s.gpus.cards.resize(1);
+        s.gpus.mode = program::GpuMode::One;
+        s.gpus.given.clear();
+        s.peer_reserves_mib.clear();
+    }
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
-    if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
+    if (s.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && s.diag_tier_ram < 0) {
         const uint64_t unit = slot * layers;
         const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer

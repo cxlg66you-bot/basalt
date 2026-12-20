@@ -149,6 +149,15 @@ target_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo
 target_link_libraries(route_tail_skip_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)
 set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+if(TARGET mistral5_kernels)
+  add_executable(mistral5_exl3_gateless_gpu_parity tests/kernels/mistral5_exl3_gateless_gpu_parity.cu)
+  target_include_directories(mistral5_exl3_gateless_gpu_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_exl3_gateless_gpu_parity PRIVATE mistral5_kernels kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_exl3_gateless_gpu_parity COMMAND mistral5_exl3_gateless_gpu_parity)
+  set_tests_properties(mistral5_exl3_gateless_gpu_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+endif()
+
 if(BASALT_BUILD_BENCH)
   add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)
   target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})

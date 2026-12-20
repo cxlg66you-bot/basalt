@@ -42,7 +42,7 @@ struct PromptBuffers {
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     void* sort_scr = nullptr;
-    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
@@ -196,6 +196,9 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
+    std::vector<const void*> staged_blobs_;
+    uint16_t* dq_ = nullptr;
+    void exl3_products(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;

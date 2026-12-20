@@ -20,6 +20,10 @@ namespace basalt::kernels {
 
 /// Types 160 + 2 K (cpu::exl3_supported) at widths that are whole 128-value blocks.
 bool exl3_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
+/// Gateless two-matrix EXL3 layout used by Mistral 5: [up | down | suh_u svh_u suh_d svh_d].
+bool exl3_expert_gateless_supported(int gu_type, int d_type, int64_t n_in, int64_t n_out) noexcept;
+NativeExpertLayout exl3_expert_gateless_layout(int gu_type, int d_type, int64_t n_in, int64_t n_out);
+size_t exl3_expert_gateless_scratch_bytes(int64_t cap_entries, int64_t n_in, int64_t n_out);
 /// The layout of an EXL3 expert blob.
 NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// Bytes of scratch `exl3_expert_grouped` needs for `cap_entries` entries.
@@ -53,6 +57,15 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
                             float swiglu_limit = 0.f);
+
+/// Multi-rate grouped gateless dispatch for `[up | down | suh_u svh_u suh_d svh_d]` blobs.
+void exl3_expert_grouped_gateless_v8(int64_t n_in, int64_t n_out, const unsigned long long* grp_ptr,
+                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                     const int32_t* ent_tok, const uint32_t* grp_vec_off,
+                                     const uint32_t* grp_down_off, const int32_t* gu_grp_idx,
+                                     const Exl3RateBucket* gu_buckets, int n_gu_buckets, const int32_t* d_grp_idx,
+                                     const Exl3RateBucket* d_buckets, int n_d_buckets, int64_t cap_entries,
+                                     const float* x, void* scratch, float* out, void* stream, float relu2_cap);
 
 /// Per-expert device descriptor for CUDA-graph-compatible v8 PAIR1 grouped dispatch (`exl3_expert_grouped_v8_dev`).
 struct Exl3ExpertDesc {
@@ -90,5 +103,9 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// Dequantize one arbitrary EXL3 mul1 matrix per blob to row-major FP16 [n_out, n_in].  `mat_off`, `suh_off`, and
+/// `svh_off` are byte offsets relative to each blob and allow the gateless four-vector layout to be used directly.
+void exl3_dequant_mat_f16_multi(int type, int64_t n_in, int64_t n_out, size_t mat_off, size_t suh_off, size_t svh_off,
+                               const void* const* blobs, uint16_t* const* dst, int n, void* stream);
 
 }  // namespace basalt::kernels
