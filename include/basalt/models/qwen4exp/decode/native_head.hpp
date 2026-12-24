@@ -96,6 +96,9 @@ public:
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
+    /// out_bf16[r] += sum_k p_bf16[r][k] * row(tokens[r][k]), skipping p <= p_min before reading host memory.
+    void gather_weighted_add(const int32_t* tokens, const uint16_t* p_bf16, int64_t rows, int64_t k_dyn,
+                             uint16_t* out_bf16, float p_min, void* stream) const;
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }

@@ -155,7 +155,7 @@ void d2_ctx5(const uint16_t* base_ctx, const uint16_t* taps6, const uint16_t* pr
 void d2_rmsnorm_snd6(const uint16_t* h, const uint16_t* norm_w, uint16_t* out, int D, float eps, void* stream);
 void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n,
                   void* stream);
-void d2_top2(const uint16_t* logits, int32_t* out, void* stream);
+void d2_top2(const uint16_t* logits, int32_t* out, int64_t rows, void* stream);
 void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,
                        int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, void* stream);
 void d2_clamp_ids(int32_t* ids, int64_t n, int V, void* stream);

@@ -427,8 +427,16 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
     if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
-    // solo_kept deferred the GPU commit graph; flush and wait so st.gdn_state includes the kept window's tokens
-    if (!ver.wait_commit(e)) return {Status::Error, e};
+    // solo_kept deferred the GPU commit graph; flush and order so st.gdn_state includes the kept window's tokens.
+    // On single GPU, wait on the stream instead of stalling the host before launching the drafter.
+    const auto t_c0 = std::chrono::steady_clock::now();
+    if (!multi_gpu && !tp.active) {
+        if (!ver.commit_flush(e)) return {Status::Error, e};
+        ver.order_after_commit(false);
+    } else if (!ver.wait_commit(e)) {
+        return {Status::Error, e};
+    }
+    const double commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
     const cudaStream_t s = ver.stream();
     const auto& st = solo_bound_ ? *solo_bound_ : ss;
     const int H = 2048;
@@ -524,8 +532,18 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     in.gdn_state_head_stride = (int64_t) g.ssm_state_size * g.ssm_state_size;
     in.gdn_slot = ds_slot_dev;
     in.gdn_bnd_valid = ds_bndvalid_dev;
+    const auto t_d0 = std::chrono::steady_clock::now();
     if (!dspine2.draft_greedy(in, ds_out_dev, s, e)) return {Status::Error, e};
+    if (solo_hook_ != nullptr) (*solo_hook_)();
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
     if (cudaStreamSynchronize(s) != cudaSuccess) return {Status::Error, "dspine2: the draft stream failed"};
+    const double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+    dspine2.log_prof(commit_ms, sync_ms);
     int32_t out7[7];
     cudaMemcpy(out7, ds_out_dev, sizeof out7, cudaMemcpyDeviceToHost);
     for (int j = 0; j < 7; ++j) {

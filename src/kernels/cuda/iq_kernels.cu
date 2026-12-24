@@ -265,6 +265,62 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     check("iq_embed_rows");
 }
 
+namespace {
+// One warp per (row, 256-value superblock): skips weights <= p_min before touching the mapped host table.
+__global__ void __launch_bounds__(32) embed_weighted_add_kernel(int ty, const uint8_t* __restrict__ table,
+                                                                  const uint8_t* __restrict__ hot, int64_t n_hot,
+                                                                  size_t row_bytes, const int32_t* __restrict__ tokens,
+                                                                  const uint16_t* __restrict__ p_bf16, int64_t k_dyn,
+                                                                  int64_t n_embd, uint16_t* __restrict__ out_bf16,
+                                                                  float p_min) {
+    __shared__ float tmp[256];
+    const int r = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    const int64_t out_base = (int64_t) r * n_embd + (int64_t) b * 256;
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = __uint_as_float((uint32_t) out_bf16[out_base + lane + 32 * j] << 16);
+    const int64_t row_off = (int64_t) r * k_dyn;
+    for (int64_t base = 0; base < k_dyn; base += 32) {
+        const int64_t k = base + lane;
+        const float p = k < k_dyn ? __uint_as_float((uint32_t) p_bf16[row_off + k] << 16) : 0.0f;
+        unsigned mask = __ballot_sync(0xffffffffu, p > p_min);
+        while (mask != 0) {
+            const int off = __ffs(mask) - 1;
+            mask &= mask - 1;
+            const int32_t tok = tokens[row_off + base + off];
+            const float pk = __shfl_sync(0xffffffffu, p, off);
+            const uint8_t* trow = (tok < n_hot ? hot : table) + (size_t) tok * row_bytes;
+            dq_dispatch<float>(ty, trow, b, tmp, lane);
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] += pk * tmp[lane + 32 * j];
+            __syncwarp();
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t u = __float_as_uint(acc[j]);
+        out_bf16[out_base + lane + 32 * j] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+}
+}  // namespace
+
+void iq_embed_weighted_add(int t, const void* table, size_t row_bytes, const int32_t* tokens, const uint16_t* p_bf16,
+                           int64_t rows, int64_t k_dyn, int64_t n_embd, uint16_t* out_bf16, void* stream,
+                           const void* hot, int64_t n_hot, float p_min) {
+    if (rows <= 0 || k_dyn <= 0) return;
+    if (n_embd % 256 != 0 || !embed_type_supported(t)) {
+        basalt::log::error("basalt", "iq_embed_weighted_add: bad arguments");
+        std::exit(1);
+    }
+    if (hot == nullptr) n_hot = 0;
+    dim3 grid((unsigned) rows, (unsigned) (n_embd / 256));
+    embed_weighted_add_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, p_bf16, k_dyn, n_embd, out_bf16,
+        p_min);
+    check("iq_embed_weighted_add");
+}
+
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);

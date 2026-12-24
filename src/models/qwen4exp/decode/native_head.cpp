@@ -344,6 +344,15 @@ void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, v
                                    hot ? n_hot_ : 0);
 }
 
+void NativeEmbed::gather_weighted_add(const int32_t* tokens, const uint16_t* p_bf16, int64_t rows, int64_t k_dyn,
+                                      uint16_t* out_bf16, float p_min, void* stream) const {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const bool hot = dev == hot_device_;
+    basalt::kernels::iq_embed_weighted_add(type_, dev_, row_, tokens, p_bf16, rows, k_dyn, n_embd_, out_bf16, stream,
+                                           hot ? hot_ : nullptr, hot ? n_hot_ : 0, p_min);
+}
+
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     int dev = 0;
     cudaGetDevice(&dev);

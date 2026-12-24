@@ -64,24 +64,44 @@ __global__ void steer_add_k(const uint16_t* hn, const uint16_t* st, uint16_t* hq
         }
     }
 }
-__global__ void top2_k(const uint16_t* logits, int32_t* out) {
-    if (threadIdx.x != 0) return;
-    float b1 = -1.0e30f, b2 = -1.0e30f;
-    int i1 = 0, i2 = 1;
-    for (int i = 0; i < 1024; ++i) {
-        const float v = bf2f(logits[i]);
-        if (v > b1) {
-            b2 = b1;
-            i2 = i1;
-            b1 = v;
-            i1 = i;
-        } else if (v > b2) {
-            b2 = v;
-            i2 = i;
-        }
+__device__ __forceinline__ void top2_insert(float v, int idx, float& b1, int& i1, float& b2, int& i2) {
+    if (v > b1 || (v == b1 && idx < i1)) {
+        b2 = b1;
+        i2 = i1;
+        b1 = v;
+        i1 = idx;
+    } else if (v > b2 || (v == b2 && idx < i2)) {
+        b2 = v;
+        i2 = idx;
     }
-    out[0] = i1;
-    out[1] = i2;
+}
+__global__ void top2_k(const uint16_t* logits, int32_t* out) {
+    __shared__ float sv1[256], sv2[256];
+    __shared__ int32_t si1[256], si2[256];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const uint16_t* lr = logits + (int64_t) r * 1024;
+    // 256 threads x 4 elements = 1024: start from two real indices so ties and -inf match serial scan.
+    float b1 = bf2f(lr[tid]), b2 = bf2f(lr[tid + 256]);
+    int i1 = tid, i2 = tid + 256;
+    if (b2 > b1 || (b2 == b1 && i2 < i1)) {
+        const float tf = b1; b1 = b2; b2 = tf;
+        const int ti = i1; i1 = i2; i2 = ti;
+    }
+    top2_insert(bf2f(lr[tid + 512]), tid + 512, b1, i1, b2, i2);
+    top2_insert(bf2f(lr[tid + 768]), tid + 768, b1, i1, b2, i2);
+    sv1[tid] = b1; si1[tid] = i1;
+    sv2[tid] = b2; si2[tid] = i2;
+    __syncthreads();
+    if (tid == 0) {
+        b1 = sv1[0]; i1 = si1[0];
+        b2 = sv2[0]; i2 = si2[0];
+        for (int t = 1; t < 256; ++t) {
+            top2_insert(sv1[t], si1[t], b1, i1, b2, i2);
+            top2_insert(sv2[t], si2[t], b1, i1, b2, i2);
+        }
+        out[r * 2 + 0] = i1;
+        out[r * 2 + 1] = i2;
+    }
 }
 __global__ void cluster_select_k(const int32_t* top2, const int32_t* tok, const uint8_t* novel, int32_t* ids,
                                  uint8_t* nov, int64_t rows) {
@@ -134,8 +154,8 @@ void d2_rmsnorm_snd6(const uint16_t* h, const uint16_t* norm_w, uint16_t* out, i
 void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n, void* stream) {
     steer_add_k<<<256, 256, 0, (cudaStream_t) stream>>>(hn_conv, steer, hq, hkv, n);
 }
-void d2_top2(const uint16_t* logits, int32_t* out, void* stream) {
-    top2_k<<<1, 256, 0, (cudaStream_t) stream>>>(logits, out);
+void d2_top2(const uint16_t* logits, int32_t* out, int64_t rows, void* stream) {
+    top2_k<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(logits, out);
 }
 void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,
                        int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, void* stream) {

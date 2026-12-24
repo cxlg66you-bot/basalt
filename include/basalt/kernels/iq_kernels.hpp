@@ -45,6 +45,10 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// table's first `n_hot` rows, read instead of the table for those ids (the same bytes).
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream, const void* hot = nullptr, int64_t n_hot = 0);
+/// out_bf16[r] += sum_k p_bf16[r][k] * row(tokens[r][k]), skipping entries with p <= p_min before reading `table`.
+void iq_embed_weighted_add(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens,
+                           const uint16_t* p_bf16, int64_t rows, int64_t k_dyn, int64_t n_embd, uint16_t* out_bf16,
+                           void* stream, const void* hot = nullptr, int64_t n_hot = 0, float p_min = 0.0f);
 /// One expert's gate and up matrices (n_ff rows of n_embd each) into the interleaved fp16 layout the prompt path
 /// uses: row 2r = gate row r, row 2r+1 = up row r.  `scale` (device, NVFP4 only): {s_gate, s_up}, as iq_dequant_f16.
 /// `up_type`: the up rows' type (-1: ggml_type).

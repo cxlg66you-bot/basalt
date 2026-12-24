@@ -254,6 +254,8 @@ public:
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// One greedy draft step: `slots` sequences, each producing seven proposal tokens into out_tok [slots * 7].
     bool draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cudaStream_t s, std::string& err);
+    /// Logs the last sampled draft_greedy() stage timings (call after stream sync).
+    void log_prof(double commit_ms, double sync_ms);
     bool on() const { return loaded_; }
     const Dspine2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
