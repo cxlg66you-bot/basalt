@@ -285,6 +285,7 @@ private:
     basalt::core::Dspine2Capture ds_cap{};
     int32_t* ds_cap_sel_dev{};
     int32_t* ds_qsa_cur_dev{};   ///< [5][2048] int32: the anchor row's curated QSA selection (local window + sparse)
+    int32_t* ds_qsa_step_dev{};  ///< kStepCount: width 2048 for streamed-KV resolve of that selection
     basalt::kernels::Dspine2SampleParams* ds_sample_dev{};   ///< the tail walk's draw params, rewritten per draft
     uint16_t* ds_cap_gdn_dev{};
     float* ds_tap_dev{};

@@ -130,8 +130,10 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = chunk * RT + (int) threadIdx.x; i < width; i += n_chunks * RT) {
-            const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            const int id = qi[i];
+            if (id < 0) continue;   // -1 padding (the DSpine2 curated selection)
+            const int b = id / page_size;
+            if (i > 0 && qi[i - 1] >= 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             // Different queries can visit the same page. Claim misses and observe hits in one atomic operation.
             const int sl = atomicCAS(&m.page_table[b], -1, -2);

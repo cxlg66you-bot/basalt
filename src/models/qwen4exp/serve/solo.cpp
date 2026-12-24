@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
@@ -491,8 +492,8 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
         int qi = 0;
         for (int m = 0; m < l; ++m) qi += basalt::core::is_qsa_layer(g, m) ? 1 : 0;
         const basalt::core::QsaState& qs = st.qsa_states[qi];
-        if (qs.kv_mode != 0)
-            return {Status::Error, "dspine2: the target's QSA cache is streamed (kv_mode != 0); run with a resident cache"};
+        if (qs.kv_mode > 1)
+            return {Status::Error, "dspine2: the target's QSA cache is a ring (kv_mode 2)"};
         basalt::core::Dspine2QsaKvRef& qr = in.qsa[i];
         qr.page_table = qs.page_table;
         if (qs.kv_hybrid) {   // K int8 (exact scores), V rotated Q4_0 blocks
@@ -528,6 +529,9 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
                 return {Status::Error, "dspine2: the target's fp16 QSA pools are missing"};
         }
         in.qsa_sel[i] = ds_qsa_cur_dev + (size_t) i * 2048;
+        // Streamed KV: the curated cells are not the last verify window's selection, so resolve them before the draft reads.
+        if (qs.kv_mode == 1)
+            basalt::core::qsa_kv_resolve(qs, g, in.qsa_sel[i], ds_qsa_step_dev, 1, 2048, s);
     }
     in.qsa_page_size = basalt::kernels::qsa_real_shapes().page_size;
     in.qsa_cnt = nullptr;   // the curated selection is -1 padded to 2048; the reader skips the padding

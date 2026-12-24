@@ -284,6 +284,7 @@ int Engine::init_verify() {
         ds_cap.rows = rows;
         if (cudaMalloc((void**) &ds_cap_sel_dev, (size_t) 5 * rows * 2048 * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_qsa_cur_dev, (size_t) 5 * 2048 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_qsa_step_dev, basalt::kernels::qsa_step_bytes()) != cudaSuccess ||
             cudaMalloc((void**) &ds_sample_dev, sizeof(basalt::kernels::Dspine2SampleParams)) != cudaSuccess ||
             cudaMalloc((void**) &ds_cap_gdn_dev, (size_t) 2 * rows * 2048 * 2) != cudaSuccess ||
             cudaMalloc((void**) &ds_tap_dev, (size_t) rows * 6 * 2048 * 4) != cudaSuccess ||
@@ -301,6 +302,11 @@ int Engine::init_verify() {
             return 1;
         }
         cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
+        {
+            int32_t step_h[basalt::kernels::kStepCount] = {};
+            step_h[basalt::kernels::kStepWidth] = 2048;
+            cudaMemcpy(ds_qsa_step_dev, step_h, sizeof step_h, cudaMemcpyHostToDevice);
+        }
         ds_cap.qsa_sel = ds_cap_sel_dev;
         ds_cap.gdn_x = ds_cap_gdn_dev;
         ds_committed = 0;

@@ -255,6 +255,24 @@ bool run(int fmt) {
         ++bad;
     }
 
+    // -1 padding (the DSpine2 curated selection): resolve must skip it, so block 0 stays out unless it is named
+    {
+        k::kv_stream_reset(m, nullptr);
+        std::vector<int32_t> hids((size_t) cap, -1);
+        hids[0] = 8; hids[1] = 9; hids[2] = 10; hids[3] = 11;
+        const int32_t hst[k::kStepCount] = {(int32_t) (N - 1), (int32_t) N, (int32_t) (N / 4), (int32_t) cap};
+        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "pad ids");
+        ck(cudaMemcpy(steps, hst, sizeof hst, cudaMemcpyHostToDevice), "pad steps");
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, 1, cap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "pad resolve");
+        ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pad pt");
+        if (pt[0] >= 0 || pt[2] < 0) {
+            std::fprintf(stderr, "%s: -1 padding resolved block 0 (table %d) or missed block 2 (table %d)\n",
+                         name, pt[0], pt[2]);
+            ++bad;
+        }
+    }
+
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
         const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;
