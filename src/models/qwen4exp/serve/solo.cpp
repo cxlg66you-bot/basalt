@@ -413,6 +413,8 @@ void Engine::ds_capture_commit(int keep) {
     ds_filled = std::min(3, ds_filled + keep);
     ds_last_pos = solo_pos_ + keep - 1;
     ds_keep_row = keep - 1;
+    basalt::log::info("basalt dspine2", "dbg capture: keep=%d solo_pos=%lld ds_last_pos=%lld ds_keep_row=%d ds_filled=%d rows=%d",
+                      keep, (long long) solo_pos_, (long long) ds_last_pos, ds_keep_row, ds_filled, rows);
 }
 
 // the DSpine2 drafter: one greedy block of 7 proposals from the anchor, reading the target's captured state
@@ -420,7 +422,11 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     std::string e;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
-    if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
+    if (ds_last_pos != pos - 1 || ds_keep_row < 0) {
+        basalt::log::info("basalt dspine2", "dbg draft skip: ds_last_pos=%lld pos=%lld ds_keep_row=%d solo_pos=%lld kept=%d",
+                          (long long) ds_last_pos, (long long) pos, ds_keep_row, (long long) solo_pos_, solo_kept_);
+        return {};
+    }
     const cudaStream_t s = ver.stream();
     const auto& st = solo_bound_ ? *solo_bound_ : ss;
     const int H = 2048;
@@ -521,6 +527,8 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
         solo_conf_[j] = 1.0f;
     }
     solo_n_ = 7;
+    basalt::log::info("basalt dspine2", "dbg drafted 7 from anchor %d pos %lld: %d %d %d %d %d %d %d",
+                      anchor, (long long) pos, out7[0], out7[1], out7[2], out7[3], out7[4], out7[5], out7[6]);
     return {};
 }
 
@@ -572,6 +580,7 @@ Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);
+    basalt::log::info("basalt dspine2", "dbg draft_end: solo_n=%d max_n=%d -> n=%d", solo_n_, max_n, n);
     return {};
 }
 
