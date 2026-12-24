@@ -61,6 +61,129 @@ struct Dspine2Config {
                           std::string& err);
 };
 
+namespace dspine2 {
+
+/// One drafter layer's tensors, as the checkpoint stores them (BF16 tensors are uint16_t pairs, F32 tensors float):
+/// the input/post-attention norms, the dense SwiGLU MLP and the two-tap convolutions, the QSA reader, and (layers 2..4)
+/// the CLSM GDN reader (the last two layers' WY reader adds the state matrices).
+struct LayerWeights {
+    const uint16_t* in_norm = nullptr;
+    const uint16_t* post_norm = nullptr;
+    const uint16_t* mlp_gate = nullptr;
+    const uint16_t* mlp_up = nullptr;
+    const uint16_t* mlp_down = nullptr;
+    const uint16_t* attn_conv_base = nullptr;   ///< [2][2][H]
+    const uint16_t* attn_conv_proj = nullptr;   ///< [512][H]
+    const uint16_t* mlp_conv_base = nullptr;    ///< [2][2][H]
+    const uint16_t* mlp_conv_proj = nullptr;    ///< [512][H]
+    const uint16_t* ctx_inject_gate = nullptr;
+    const uint16_t* ctx_inject_proj = nullptr;
+    const uint16_t* qsa_q_proj = nullptr;       ///< [8192][H]
+    const uint16_t* qsa_k_proj = nullptr;       ///< [512][H]
+    const uint16_t* qsa_v_proj = nullptr;       ///< [512][H]
+    const uint16_t* qsa_o_proj = nullptr;       ///< [H][4096]
+    const uint16_t* qsa_q_norm = nullptr;       ///< [256]
+    const uint16_t* qsa_k_norm = nullptr;       ///< [256]
+    const uint16_t* qsa_o_adapt_down = nullptr; ///< [256][H]
+    const uint16_t* qsa_o_adapt_up = nullptr;   ///< [H][256]
+    const uint16_t* qsa_q_scale = nullptr;      ///< [16][256]
+    const float* qsa_sink_logits = nullptr;     ///< [16]
+    // the CLSM GDN reader (layers 2..4): the gate, the shared q/z/out projections and the q convolution
+    const float* gate_base_scale = nullptr;     ///< [H]
+    const uint16_t* gate_up = nullptr;          ///< [H][128]
+    const uint16_t* gate_h_down = nullptr;      ///< [128][H]
+    const float* gate_s_down_bias = nullptr;    ///< [128]
+    const float* gate_s_down = nullptr;         ///< [128][32]
+    const uint16_t* gdn_conv_q = nullptr;       ///< [H][4]
+    const uint16_t* gdn_in_proj_z = nullptr;    ///< [2H][H]
+    const uint16_t* gdn_norm = nullptr;         ///< [128]
+    const uint16_t* gdn_out_proj = nullptr;     ///< [H][2H]
+    const uint16_t* gdn_q_proj = nullptr;       ///< [H][H]
+    // the WY reader (layers 3 and 4): the kv projection, the conv and the gating vectors
+    const float* gdn_A_log = nullptr;           ///< [32]
+    const uint16_t* gdn_conv_kv = nullptr;      ///< [3H][4]
+    const float* gdn_dt_bias = nullptr;         ///< [32]
+    const uint16_t* gdn_in_proj_a = nullptr;    ///< [32][H]
+    const uint16_t* gdn_in_proj_b = nullptr;    ///< [32][H]
+    const uint16_t* gdn_kv_proj = nullptr;      ///< [3H][H]
+};
+
+/// One QSP bridge hop's (0..3) tensors.
+struct HopWeights {
+    const uint16_t* read_norm = nullptr;        ///< [H]
+    const uint16_t* read_gate = nullptr;        ///< [384][H]
+    const uint16_t* read_down = nullptr;        ///< [384][H]
+    const uint16_t* read_up = nullptr;          ///< [H][384]
+    const uint16_t* cluster_router = nullptr;   ///< [1024][H]
+    const uint16_t* ctx_mod = nullptr;          ///< [512][H]
+    const uint16_t* emb_norm = nullptr;         ///< [H]
+    const uint16_t* state_norm = nullptr;       ///< [H]
+    const uint16_t* steer_e_proj = nullptr;     ///< [512][H]
+    const uint16_t* steer_out_proj = nullptr;   ///< [H][1024]
+    const uint16_t* write_proj = nullptr;       ///< [H][512]
+};
+
+/// Every tensor of the drafter's section, resolved from meta.dspine2.tensors by `load` (the targets' layer names and
+/// widths are the fixed architecture's).
+struct Weights {
+    // entry and context
+    const uint16_t* norm = nullptr;              ///< final norm, [H]
+    const uint16_t* context_norm = nullptr;      ///< [H]
+    const uint16_t* context_proj = nullptr;      ///< [H][6H]
+    const float* layer_fusion = nullptr;         ///< [5][6]
+    const uint16_t* aux_down = nullptr;          ///< [512][5H]
+    const uint16_t* aux_up = nullptr;            ///< [H][512]
+    const uint16_t* aux_norms[5] = {};           ///< [H] each
+    const uint16_t* slot_init_down = nullptr;    ///< [6*512][2H]
+    const uint16_t* slot_init_enorm = nullptr;   ///< [H]
+    const uint16_t* slot_init_hnorm = nullptr;   ///< [H]
+    const uint16_t* slot_init_embed = nullptr;   ///< [6][H]
+    const uint16_t* slot_init_up = nullptr;      ///< [6][512][H]
+    const uint16_t* mtp_eh = nullptr;            ///< mtp_slot0.eh_proj.weight [H][2H]
+    const uint16_t* mtp_enorm = nullptr;         ///< [H]
+    const uint16_t* mtp_hnorm = nullptr;         ///< [H]
+    const uint16_t* mtp_gate = nullptr;          ///< [H]
+    // the causal tail corrector
+    const uint16_t* tail_down = nullptr;         ///< [H][H]
+    const uint16_t* tail_up = nullptr;           ///< [H][FF]
+    const uint16_t* tail_gate = nullptr;         ///< [H][FF]
+    const uint16_t* tail_embed_norm = nullptr;   ///< [H]
+    const uint16_t* tail_h_norm = nullptr;       ///< [H]
+    const uint16_t* tail_lm_norm = nullptr;      ///< [H]
+    const uint16_t* tail_pfx_k = nullptr;        ///< [H][H]
+    const uint16_t* tail_pfx_q = nullptr;        ///< [H][H]
+    const uint16_t* tail_pfx_v = nullptr;        ///< [H][H]
+    const uint16_t* tail_pfx_o = nullptr;        ///< [H][H]
+    const uint16_t* tail_pfx_norm = nullptr;     ///< [H]
+    // the QSP bridge's shared tensors
+    const int64_t* core_ids = nullptr;           ///< [8192]
+    const int32_t* cluster_token_ids = nullptr;  ///< [1024][256]
+    const uint8_t* cluster_valid_mask = nullptr; ///< [1024][256]
+    const uint8_t* cluster_is_novel = nullptr;   ///< [1024][256]
+    const uint16_t* centroids_unit = nullptr;    ///< [1024][H]
+    const uint16_t* centroids_raw = nullptr;     ///< [1024][H]
+    const uint16_t* gate_e = nullptr;            ///< [512][H]
+    const uint16_t* gate_q = nullptr;            ///< [512][H]
+    const float* gate_biases = nullptr;          ///< [4][512]
+    const float* rec_gate_biases = nullptr;      ///< [3][512]
+    const float* raw_inv_temp = nullptr;         ///< [4]
+    const float* read_res_scales = nullptr;      ///< [4]
+    const float* steer_scales = nullptr;         ///< [4]
+    const float* write_scales = nullptr;         ///< [4]
+    const uint16_t* adj_v = nullptr;             ///< [512][H]
+    const uint16_t* innov_down = nullptr;        ///< [384][5*512]
+    const uint16_t* innov_norm = nullptr;        ///< [H]
+    const uint16_t* innov_up = nullptr;          ///< [H][384]
+    const uint16_t* pfx_k = nullptr;             ///< [512][H]
+    const uint16_t* pfx_q = nullptr;             ///< [512][H]
+    const uint16_t* pfx_v = nullptr;             ///< [512][H]
+    const uint16_t* spine_norm = nullptr;        ///< [512]
+    LayerWeights layers[kLayers];
+    HopWeights hops[4];
+};
+
+}  // namespace dspine2
+
 class Dspine2Drafter {
 public:
     Dspine2Drafter() = default;
@@ -93,6 +216,7 @@ private:
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   ///< the section's bytes on the device
     FileRange vocab_;
+    dspine2::Weights wts_;
 };
 
 }  // namespace basalt::core

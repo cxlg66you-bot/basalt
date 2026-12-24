@@ -209,6 +209,127 @@ bool check_all_tensors(const std::map<std::string, Json>& tens, uint64_t section
     return ok;
 }
 
+// Resolves every tensor the runtime reads from the validated table: the pointers point into `w` (the section's bytes
+// on the device), each at the offset meta.dspine2.tensors records.
+void resolve_weights(const std::map<std::string, Json>& tens, uint8_t* w, Weights& t) {
+    const auto byte = [&](const std::string& name) -> uint8_t* {
+        const auto it = tens.find(name);
+        return w + (it == tens.end() ? 0 : it->second.get("offset")->u);
+    };
+    const auto b = [&](const std::string& name) -> const uint16_t* { return (const uint16_t*) byte(name); };
+    const auto f = [&](const std::string& name) -> const float* { return (const float*) byte(name); };
+    t.norm = b("norm.weight");
+    t.context_norm = b("context_norm.weight");
+    t.context_proj = b("context_proj.weight");
+    t.layer_fusion = f("layer_fusion_weights");
+    t.aux_down = b("aux_fusion.down.weight");
+    t.aux_up = b("aux_fusion.up.weight");
+    for (int i = 0; i < kLayers; ++i)
+        t.aux_norms[i] = b("aux_fusion.norms." + std::to_string(i) + ".weight");
+    t.slot_init_down = b("slot_init.down.weight");
+    t.slot_init_enorm = b("slot_init.enorm.weight");
+    t.slot_init_hnorm = b("slot_init.hnorm.weight");
+    t.slot_init_embed = b("slot_init.slot_embed");
+    t.slot_init_up = b("slot_init.up");
+    t.mtp_eh = b("mtp_slot0.eh_proj.weight");
+    t.mtp_enorm = b("mtp_slot0.enorm.weight");
+    t.mtp_hnorm = b("mtp_slot0.hnorm.weight");
+    t.mtp_gate = b("mtp_slot0.gate");
+    t.tail_down = b("tail_corrector.down_proj.weight");
+    t.tail_up = b("tail_corrector.up_proj.weight");
+    t.tail_gate = b("tail_corrector.gate_proj.weight");
+    t.tail_embed_norm = b("tail_corrector.embed_norm.weight");
+    t.tail_h_norm = b("tail_corrector.h_norm.weight");
+    t.tail_lm_norm = b("tail_corrector.lm_norm.weight");
+    t.tail_pfx_k = b("tail_corrector.pfx_k.weight");
+    t.tail_pfx_q = b("tail_corrector.pfx_q.weight");
+    t.tail_pfx_v = b("tail_corrector.pfx_v.weight");
+    t.tail_pfx_o = b("tail_corrector.pfx_o.weight");
+    t.tail_pfx_norm = b("tail_corrector.pfx_norm.weight");
+    t.core_ids = (const int64_t*) byte("bridge.core_ids");
+    t.cluster_token_ids = (const int32_t*) byte("bridge.cluster_token_ids");
+    t.cluster_valid_mask = byte("bridge.cluster_valid_mask");
+    t.cluster_is_novel = byte("bridge.cluster_is_novel");
+    t.centroids_unit = b("bridge.centroids_unit");
+    t.centroids_raw = b("bridge.centroids_raw");
+    t.gate_e = b("bridge.gate_e.weight");
+    t.gate_q = b("bridge.gate_q.weight");
+    t.gate_biases = f("bridge.gate_biases");
+    t.rec_gate_biases = f("bridge.rec_gate_biases");
+    t.raw_inv_temp = f("bridge.raw_inv_temp");
+    t.read_res_scales = f("bridge.read_res_scales");
+    t.steer_scales = f("bridge.steer_scales");
+    t.write_scales = f("bridge.write_scales");
+    t.adj_v = b("bridge.adj_v.weight");
+    t.innov_down = b("bridge.innov_down.weight");
+    t.innov_norm = b("bridge.innov_norm.weight");
+    t.innov_up = b("bridge.innov_up.weight");
+    t.pfx_k = b("bridge.pfx_k.weight");
+    t.pfx_q = b("bridge.pfx_q.weight");
+    t.pfx_v = b("bridge.pfx_v.weight");
+    t.spine_norm = b("bridge.spine_norm.weight");
+    for (int l = 0; l < kLayers; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        LayerWeights& L = t.layers[l];
+        L.in_norm = b(p + "input_layernorm.weight");
+        L.post_norm = b(p + "post_attention_layernorm.weight");
+        L.mlp_gate = b(p + "mlp.gate_proj.weight");
+        L.mlp_up = b(p + "mlp.up_proj.weight");
+        L.mlp_down = b(p + "mlp.down_proj.weight");
+        L.attn_conv_base = b(p + "attn_conv.base_kernel");
+        L.attn_conv_proj = b(p + "attn_conv.kernel_projection.weight");
+        L.mlp_conv_base = b(p + "mlp_conv.base_kernel");
+        L.mlp_conv_proj = b(p + "mlp_conv.kernel_projection.weight");
+        L.ctx_inject_gate = b(p + "ctx_inject_gate");
+        L.ctx_inject_proj = b(p + "ctx_inject_proj.weight");
+        L.qsa_q_proj = b(p + "qsa_reader.q_proj.weight");
+        L.qsa_k_proj = b(p + "qsa_reader.k_proj.weight");
+        L.qsa_v_proj = b(p + "qsa_reader.v_proj.weight");
+        L.qsa_o_proj = b(p + "qsa_reader.o_proj.weight");
+        L.qsa_q_norm = b(p + "qsa_reader.q_norm.weight");
+        L.qsa_k_norm = b(p + "qsa_reader.k_norm.weight");
+        L.qsa_o_adapt_down = b(p + "qsa_reader.o_adapt_down.weight");
+        L.qsa_o_adapt_up = b(p + "qsa_reader.o_adapt_up.weight");
+        L.qsa_q_scale = b(p + "qsa_reader.q_scale");
+        L.qsa_sink_logits = f(p + "qsa_reader.sink_logits");
+        if (l >= 2) {
+            L.gate_base_scale = f(p + "clsm_gate.base_scale");
+            L.gate_up = b(p + "clsm_gate.gate_up.weight");
+            L.gate_h_down = b(p + "clsm_gate.h_down.weight");
+            L.gate_s_down_bias = f(p + "clsm_gate.s_down.bias");
+            L.gate_s_down = f(p + "clsm_gate.s_down.weight");
+            L.gdn_conv_q = b(p + "gdn_reader.conv_q_weight");
+            L.gdn_in_proj_z = b(p + "gdn_reader.in_proj_z.weight");
+            L.gdn_norm = b(p + "gdn_reader.norm.weight");
+            L.gdn_out_proj = b(p + "gdn_reader.out_proj.weight");
+            L.gdn_q_proj = b(p + "gdn_reader.q_proj.weight");
+        }
+        if (l >= 3) {
+            L.gdn_A_log = f(p + "gdn_reader.A_log");
+            L.gdn_conv_kv = b(p + "gdn_reader.conv_kv_weight");
+            L.gdn_dt_bias = f(p + "gdn_reader.dt_bias");
+            L.gdn_in_proj_a = b(p + "gdn_reader.in_proj_a.weight");
+            L.gdn_in_proj_b = b(p + "gdn_reader.in_proj_b.weight");
+            L.gdn_kv_proj = b(p + "gdn_reader.kv_proj.weight");
+        }
+    }
+    for (int h = 0; h < 4; ++h) {
+        const std::string i = std::to_string(h) + ".";
+        HopWeights& H = t.hops[h];
+        H.read_norm = b("bridge.read_norms." + i + "weight");
+        H.read_gate = b("bridge.read_gate." + i + "weight");
+        H.read_down = b("bridge.read_down." + i + "weight");
+        H.read_up = b("bridge.read_up." + i + "weight");
+        H.cluster_router = b("bridge.cluster_routers." + i + "weight");
+        H.ctx_mod = b("bridge.ctx_mods." + i + "weight");
+        H.emb_norm = b("bridge.emb_norms." + i + "weight");
+        H.state_norm = b("bridge.state_norms." + i + "weight");
+        H.steer_e_proj = b("bridge.steer_e_projs." + i + "weight");
+        H.steer_out_proj = b("bridge.steer_out_projs." + i + "weight");
+        H.write_proj = b("bridge.write_projs." + i + "weight");
+    }
+}
+
 }  // namespace
 
 uint64_t Dspine2Drafter::plan_bytes(const Dspine2Config& c, const ModelGeometry& g, int sessions, int window_rows,
@@ -262,6 +383,7 @@ bool Dspine2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dspine2: load failed on the device"; return false; }
+    resolve_weights(tens->members, w_, wts_);
     (void) sessions;
     (void) window_rows;
     loaded_ = true;
