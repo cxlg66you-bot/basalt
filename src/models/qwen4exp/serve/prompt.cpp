@@ -79,7 +79,7 @@ bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t
 }
 
 int Engine::init_prompt() {
-    if ((!no_spec && (o.spec < 2 || (o.mtp.empty() && o.dflash2.empty()))) || o.prefill_chunk <= 0 ||
+    if ((!no_spec && (o.spec < 2 || (o.mtp.empty() && o.dflash2.empty() && o.dspine2.empty()))) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
         basalt::log::error("basalt serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "
                              "and --prefill CHUNK (and a fillable "
