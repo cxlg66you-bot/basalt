@@ -391,9 +391,20 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
             d2_qsa_prep(im.q_raw, im.k_raw, im.v_raw, apos, L.qsa_q_norm, L.qsa_k_norm, L.qsa_q_scale, im.q_grp,
                         im.k_blk, im.v_blk, 1, 7, eps, s);
-            d2_qsa_attn(im.q_grp, im.k_blk, im.v_blk, im.q_raw, in.qsa_k[li], in.qsa_v[li], in.qsa_page[li],
-                        in.qsa_page_size, in.qsa_sel[li] + (size_t) i * kKSel, in.qsa_cnt + i, L.qsa_sink_logits,
-                        im.ao_heads, im.stats, 1, 7, kKSel, s);
+            {
+                const Dspine2QsaKvRef& qr = in.qsa[li];
+                Dspine2KvCache kvc{};
+                kvc.k_pool = qr.k_pool; kvc.v_pool = qr.v_pool;
+                kvc.k_q = qr.k_q; kvc.v_q = qr.v_q;
+                kvc.k_scale = qr.k_scale; kvc.v_scale = qr.v_scale;
+                kvc.k_q4 = qr.k_q4; kvc.v_q4 = qr.v_q4;
+                kvc.k_q80 = qr.k_q80; kvc.v_q51 = qr.v_q51;
+                kvc.page_table = qr.page_table;
+                kvc.page_size = in.qsa_page_size;
+                kvc.mode = qr.mode; kvc.fp4 = qr.fp4; kvc.rot = qr.rot;
+                d2_qsa_attn(im.q_grp, im.k_blk, im.v_blk, im.q_raw, kvc, in.qsa_sel[li] + (size_t) i * kKSel,
+                            in.qsa_cnt + i, L.qsa_sink_logits, im.ao_heads, im.stats, 1, 7, kKSel, s);
+            }
             ok = ok && gemm(im.ao_heads, L.qsa_o_proj, im.ao, 7, 4096, H);
             if (li >= 2 && ok) {
                 const bool wy = li >= 3;

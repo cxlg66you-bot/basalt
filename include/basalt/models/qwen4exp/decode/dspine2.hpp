@@ -188,6 +188,27 @@ struct Weights {
 
 }  // namespace dspine2
 
+/// One target QSA layer's cache for the drafter's reader: the stored form (QsaState's flags), its pools and the page
+/// table.  mode: 0 fp16 pools; 1 int8 codes + fp16 scale per 64 values; 2 18-byte q4 blocks (fp4: NVFP4, else Q4_0);
+/// 3 k8v4 (K int8, V q4_0); 4 k8v5 (K Q8_0, V Q5_1).  rot: 0 none, 1 K and V rotated by the normalized 256-point
+/// Hadamard (the reader rotates q and turns the output back), 2 only V rotated.
+struct Dspine2QsaKvRef {
+    const uint8_t* k_pool = nullptr;   ///< mode 0: fp16 [pages][2][page_size][256]
+    const uint8_t* v_pool = nullptr;
+    const int8_t* k_q = nullptr;       ///< modes 1, 3: int8 codes [pages][2][page_size][256]
+    const int8_t* v_q = nullptr;
+    const uint16_t* k_scale = nullptr; ///< modes 1, 3: fp16 [pages][2][page_size][4]
+    const uint16_t* v_scale = nullptr;
+    const uint8_t* k_q4 = nullptr;     ///< modes 2, 3: 18-byte blocks, 8 per head row
+    const uint8_t* v_q4 = nullptr;
+    const uint8_t* k_q80 = nullptr;    ///< mode 4: Q8_0 blocks, 8x34 bytes per head row
+    const uint8_t* v_q51 = nullptr;    ///< mode 4: Q5_1 blocks, 8x24 bytes per head row
+    const int32_t* page_table = nullptr;
+    int mode = 0;
+    int fp4 = 0;
+    int rot = 0;
+};
+
 /// The target state one draft step reads (device pointers, `slots` sequences of up to 64 in one call; the drafter runs
 /// slot by slot): the anchor token and its position, whether the previous position is valid, the target's last hidden
 /// (h_prev) and five aux layer taps, the five target QSA caches (fp16 paged pools, page tables, the selected cells and
@@ -199,9 +220,7 @@ struct Dspine2Inputs {
     const uint8_t* valid_prev = nullptr;    ///< [slots]
     const uint16_t* h_prev = nullptr;       ///< [slots][2048] bf16
     const uint16_t* aux_prev = nullptr;     ///< [slots][5][2048] bf16
-    const uint16_t* qsa_k[5] = {};          ///< [pages][2][page_size][256] fp16, per drafter layer
-    const uint16_t* qsa_v[5] = {};
-    const int32_t* qsa_page[5] = {};        ///< logical page -> physical page (null: unpaged)
+    Dspine2QsaKvRef qsa[5];                 ///< the target QSA cache of each drafter layer (layer i reads 23,27,31,35,39)
     int qsa_page_size = 1;
     const int32_t* qsa_sel[5] = {};         ///< [slots][2048] logical cells
     const int32_t* qsa_cnt = nullptr;       ///< [slots]

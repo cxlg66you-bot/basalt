@@ -50,14 +50,32 @@ void d2_conv2_finish(const uint16_t* sub, const uint16_t* c, const uint16_t* bas
 void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v_raw, const int32_t* pos,
                  const uint16_t* q_norm, const uint16_t* k_norm, const uint16_t* q_scale, uint16_t* q_grp,
                  uint16_t* k_blk, uint16_t* v_blk, int M, int B, float eps, void* stream);
+/// One target QSA cache for the drafter's reader (the stored form and its pools; see decode/dspine2.hpp's ref).
+struct Dspine2KvCache {
+    const uint8_t* k_pool = nullptr;
+    const uint8_t* v_pool = nullptr;
+    const int8_t* k_q = nullptr;
+    const int8_t* v_q = nullptr;
+    const uint16_t* k_scale = nullptr;
+    const uint16_t* v_scale = nullptr;
+    const uint8_t* k_q4 = nullptr;
+    const uint8_t* v_q4 = nullptr;
+    const uint8_t* k_q80 = nullptr;
+    const uint8_t* v_q51 = nullptr;
+    const int32_t* page_table = nullptr;
+    int page_size = 4;
+    int mode = 0;
+    int fp4 = 0;
+    int rot = 0;
+};
+
 // Prefix + block + sink attention for one layer: q_grp/k_blk/v_blk as above; the target's paged fp16 QSA cache: k_pool and
 // v_pool as [page][2][page_size][256] half, page_table maps a logical page to its physical page; sel [M][k_sel] int32 are
 // logical cells, cnt [M] how many are valid; q_raw's gate half; sink [16] f32; alibi-free.
 // Outputs ao_heads [rows][4096] bf16 (16 x 256) and stats [rows][32] f32 (16 sinks + 16 tanh(0.1 lse_kv)).
 void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
-                 const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
-                 const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats, int M,
-                 int B, int k_sel, void* stream);
+                 const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
+                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream);
 
 // ---- CLSM GDN reader ----
 // One call per drafter layer with a GDN map.  q_d [rows][2048] (16 heads of 128); z_src [rows][4096] (32 heads of 128);

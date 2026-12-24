@@ -333,18 +333,107 @@ __global__ void qsa_prep_k(const uint16_t* q_raw, const uint16_t* k_raw, const u
     }
 }
 
+// ---- QSA cache decoding (fp16 / int8 / NVFP4 / Q4_0 / k8v4 / k8v5) ----
+__device__ __forceinline__ float f16v(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+// E2M1 code (sign bit 3) to its value
+__device__ __forceinline__ float e2m1v(int n) {
+    const int e = (n >> 1) & 3, m = n & 1;
+    const float mag = e == 0 ? 0.5f * (float) m : (1.0f + 0.5f * (float) m) * exp2f((float) (e - 1));
+    return (n & 8) ? -mag : mag;
+}
+// E4M3FN byte to its value (NaN encodings read 0)
+__device__ __forceinline__ float e4m3v(int b) {
+    const int e = (b >> 3) & 15, m = b & 7;
+    float mag;
+    if (e == 0) mag = (float) m * 0.001953125f;
+    else if (e == 15 && m == 7) mag = 0.0f;
+    else mag = (1.0f + 0.125f * (float) m) * exp2f((float) (e - 7));
+    return (b & 128) ? -mag : mag;
+}
+__device__ __forceinline__ float q4_block_at(const uint8_t* blk, int e, int fp4) {
+    if (fp4) {
+        const uint16_t dw = *reinterpret_cast<const uint16_t*>(blk);
+        const uint8_t byte = blk[2 + (e & 15)];
+        const int nib = (e < 16) ? (byte & 15) : (byte >> 4);
+        return e2m1v(nib) * e4m3v((e < 16) ? (dw & 0xff) : ((dw >> 8) & 0xff));
+    }
+    const float d = f16v(*reinterpret_cast<const uint16_t*>(blk));
+    const uint8_t byte = blk[2 + (e & 15)];
+    const int nib = (e < 16) ? (byte & 15) : (byte >> 4);
+    return ((float) nib - 8.0f) * d;
+}
+// One element of a selected KV cell's head row (d in 0..255).
+__device__ __forceinline__ float kv_elem(const Dspine2KvCache& kv, int64_t row, int d, int is_v) {
+    switch (kv.mode) {
+    case 0: return f16v(*(const uint16_t*) ((is_v ? kv.v_pool : kv.k_pool) + (row * 256 + d) * 2));
+    case 1: {
+        const int8_t* q = (is_v ? kv.v_q : kv.k_q) + row * 256 + d;
+        const uint16_t* sc = is_v ? kv.v_scale : kv.k_scale;
+        return (float) (*q) * f16v(sc[row * 4 + (d >> 6)]);
+    }
+    case 2: {
+        const uint8_t* pool = is_v ? kv.v_q4 : kv.k_q4;
+        return q4_block_at(pool + row * 144 + (size_t) (d >> 5) * 18, d & 31, kv.fp4);
+    }
+    case 3: {
+        if (!is_v) {
+            const int8_t* q = kv.k_q + row * 256 + d;
+            return (float) (*q) * f16v(kv.k_scale[row * 4 + (d >> 6)]);
+        }
+        return q4_block_at(kv.v_q4 + row * 144 + (size_t) (d >> 5) * 18, d & 31, 0);
+    }
+    case 4: {
+        if (!is_v) {
+            const uint8_t* blk = kv.k_q80 + row * 272 + (size_t) (d >> 5) * 34;
+            return f16v(*reinterpret_cast<const uint16_t*>(blk)) * (float) (int8_t) blk[2 + (d & 31)];
+        }
+        const uint8_t* blk = kv.v_q51 + row * 192 + (size_t) (d >> 5) * 24;
+        const float dd = f16v(*reinterpret_cast<const uint16_t*>(blk));
+        const float mm = f16v(*reinterpret_cast<const uint16_t*>(blk + 2));
+        const uint8_t* qh = blk + 4;
+        const uint8_t* qs = blk + 8;
+        const int e = d & 31;
+        const int lo = (e < 16) ? (qs[e] & 15) : (qs[e - 16] >> 4);
+        const int hi = (qh[e >> 3] >> (e & 7)) & 1;
+        return dd * (float) (lo | (hi << 4)) + mm;
+    }
+    }
+    return 0.0f;
+}
+// The orthonormal 256-point fast Walsh-Hadamard transform over shared `xs` (scale 1/16; its own inverse); block of 256.
+__device__ __forceinline__ void fwht256(float* xs, int t) {
+#pragma unroll
+    for (int len = 1; len < 256; len <<= 1) {
+        __syncthreads();
+        if ((t & len) == 0) {
+            const float a = xs[t], b = xs[t | len];
+            xs[t] = a + b;
+            xs[t | len] = a - b;
+        }
+    }
+    __syncthreads();
+    xs[t] *= 0.0625f;
+    __syncthreads();
+}
+
 // Prefix + block + sink attention: one block per (row, query head), thread d owns dimension d (256 threads).
 __global__ void qsa_attn_k(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
-                           const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
-                           const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats,
-                           int B, int K_SEL) {
+                           Dspine2KvCache kv, const int32_t* sel, const int32_t* cnt, const float* sink,
+                           uint16_t* ao_heads, float* stats, int B, int K_SEL) {
     __shared__ float red[8];
+    __shared__ float sh[256];
     const int row = blockIdx.x, h = blockIdx.y;
     const int m = row / B, s = row % B;
     const int kvh = h >> 3, gsub = h & 7;
     const int d = threadIdx.x;   // 0..255
     const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + gsub) * 256;
     const float qv = bf2f(qrow[d]);
+    float qp = qv;
+    if (kv.rot == 1) {   // K stored rotated: prefix scores use the rotated query (block attention stays unrotated)
+        sh[d] = qv;
+        fwht256(sh, d);
+        qp = sh[d];
+    }
     int n = cnt ? cnt[m] : K_SEL;
     if (n > K_SEL) n = K_SEL;
     const int32_t* selm = sel + (int64_t) m * K_SEL;
@@ -352,20 +441,24 @@ __global__ void qsa_attn_k(const uint16_t* q_grp, const uint16_t* k_blk, const u
     for (int k = 0; k < n; ++k) {
         const int cell = selm[k];
         if (cell < 0) continue;
-        const int page = cell / page_size, poff = cell - page * page_size;
-        const int phys = page_table ? page_table[page] : page;
-        const int64_t off = (((int64_t) (phys * 2 + kvh) * page_size) + poff) * 256 + d;
-        const float kv = __half2float(*(const __half*) (k_pool + off));
-        const float dot = block_sum(qv * kv * 0.0625f, red);
+        const int page = cell / kv.page_size, poff = cell - page * kv.page_size;
+        const int phys = kv.page_table ? kv.page_table[page] : page;
+        const int64_t rw = (int64_t) (phys * 2 + kvh) * kv.page_size + poff;
+        const float dot = block_sum(qp * kv_elem(kv, rw, d, 0) * 0.0625f, red);
         const float mn = fmaxf(mpre, dot);
         const float a = expf(mpre - mn), p = expf(dot - mn);
-        const float vv = __half2float(*(const __half*) (v_pool + off));
+        const float vv = kv_elem(kv, rw, d, 1);
         opre = opre * a + p * vv;
         lpre = lpre * a + p;
         mpre = mn;
     }
     float lse_pre = lpre > 0.0f ? mpre + logf(lpre) : -1.0e30f;
     if (lpre > 0.0f) opre /= lpre;
+    if (kv.rot == 1 || kv.rot == 2) {   // V stored rotated: turn the prefix output back before the merge
+        sh[d] = opre;
+        fwht256(sh, d);
+        opre = sh[d];
+    }
     float mblk = -1.0e30f, lblk = 0.0f, oblk = 0.0f;
     for (int j = 0; j <= s; ++j) {
         const int64_t g2 = (int64_t) (m * 2 + kvh) * B + j;
@@ -386,15 +479,14 @@ __global__ void qsa_attn_k(const uint16_t* q_grp, const uint16_t* k_blk, const u
         lse_kv = lse_blk;
     }
     const float sk = sink[h];
-    const float p_sink = sigf(sk - lse_kv);
-    const float ma = fmaxf(lse_kv, sk);
-    const float lse_all = ma + logf(expf(lse_kv - ma) + expf(sk - ma));
+    const float lse_all_m = fmaxf(lse_kv, sk);
+    const float lse_all = lse_all_m + logf(expf(lse_kv - lse_all_m) + expf(sk - lse_all_m));
     const float w_pre = lse_pre > -1.0e20f ? expf(lse_pre - lse_all) : 0.0f;
     const float w_blk = expf(lse_blk - lse_all);
     const float gate = bf2f(q_raw[(int64_t) row * 8192 + (int64_t) h * 512 + 256 + d]);
     ao_heads[(int64_t) row * 4096 + (int64_t) h * 256 + d] = f2bf((w_pre * opre + w_blk * oblk) * sigf(gate));
     if (d == 0) {
-        stats[(int64_t) row * 32 + h] = p_sink;
+        stats[(int64_t) row * 32 + h] = sigf(sk - lse_kv);
         stats[(int64_t) row * 32 + 16 + h] = 2.0f * sigf(0.2f * lse_kv) - 1.0f;
     }
 }
@@ -822,11 +914,10 @@ void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v
                                                                                q_scale, q_grp, k_blk, v_blk, B, eps);
 }
 void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
-                 const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
-                 const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats, int M,
-                 int B, int k_sel, void* stream) {
-    qsa_attn_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(
-        q_grp, k_blk, v_blk, q_raw, k_pool, v_pool, page_table, page_size, sel, cnt, sink, ao_heads, stats, B, k_sel);
+                 const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
+                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream) {
+    qsa_attn_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(q_grp, k_blk, v_blk, q_raw, kv, sel, cnt,
+                                                                               sink, ao_heads, stats, B, k_sel);
 }
 void d2_clsm_gate_add(uint16_t* ao, const uint16_t* go, const uint16_t* dyn_g, const float* base_scale, int64_t rows,
                       int D, void* stream) {

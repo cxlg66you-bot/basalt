@@ -1,6 +1,5 @@
 #include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
-#include "basalt/models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
@@ -459,11 +458,42 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
         int qi = 0;
         for (int m = 0; m < l; ++m) qi += basalt::core::is_qsa_layer(g, m) ? 1 : 0;
         const basalt::core::QsaState& qs = st.qsa_states[qi];
-        if (qs.k_pool == nullptr || qs.kv_int8 || qs.kv_q4 || qs.kv_k8v5 || qs.kv_hybrid || qs.kv_mode != 0 || qs.kv_rot)
-            return {Status::Error, "dspine2: the target's QSA cache is not the plain fp16 one (run with --kv fp16)"};
-        in.qsa_k[i] = qs.k_pool;
-        in.qsa_v[i] = qs.v_pool;
-        in.qsa_page[i] = qs.page_table;
+        if (qs.kv_mode != 0)
+            return {Status::Error, "dspine2: the target's QSA cache is streamed (kv_mode != 0); run with a resident cache"};
+        basalt::core::Dspine2QsaKvRef& qr = in.qsa[i];
+        qr.page_table = qs.page_table;
+        if (qs.kv_hybrid) {   // K int8 (exact scores), V rotated Q4_0 blocks
+            qr.mode = 3;
+            qr.rot = 2;
+            qr.k_q = qs.k_q;
+            qr.k_scale = qs.k_scale;
+            qr.v_q4 = qs.v_q4;
+        } else if (qs.kv_k8v5) {   // K Q8_0 + V Q5_1, both rotated
+            qr.mode = 4;
+            qr.rot = 1;
+            qr.k_q80 = qs.k_q80;
+            qr.v_q51 = qs.v_q51;
+        } else if (qs.kv_q4) {   // 18-byte q4 blocks (NVFP4 when kv_fp4, else Q4_0)
+            qr.mode = 2;
+            qr.fp4 = qs.kv_fp4 ? 1 : 0;
+            qr.rot = qs.kv_rot ? 1 : 0;
+            qr.k_q4 = qs.k_q4;
+            qr.v_q4 = qs.v_q4;
+        } else if (qs.kv_int8) {   // int8 codes + fp16 scale per 64
+            qr.mode = 1;
+            qr.rot = qs.kv_rot ? 1 : 0;
+            qr.k_q = qs.k_q;
+            qr.v_q = qs.v_q;
+            qr.k_scale = qs.k_scale;
+            qr.v_scale = qs.v_scale;
+        } else {   // plain fp16 pools
+            qr.mode = 0;
+            qr.rot = 0;
+            qr.k_pool = (const uint8_t*) qs.k_pool;
+            qr.v_pool = (const uint8_t*) qs.v_pool;
+            if (qs.k_pool == nullptr || qs.v_pool == nullptr)
+                return {Status::Error, "dspine2: the target's fp16 QSA pools are missing"};
+        }
         in.qsa_sel[i] = ds_cap_sel_dev + ((size_t) i * ds_cap.rows + ds_keep_row) * 2048;
     }
     in.qsa_page_size = basalt::kernels::qsa_real_shapes().page_size;
