@@ -58,6 +58,8 @@ struct Dspine2Drafter::Impl {
     void* xq = nullptr;
     void* key = nullptr;
     cudaEvent_t prof_ev[23] = {};
+    cudaEvent_t qsa_ev[5][2] = {};
+    cudaEvent_t gdn_ev[3][2] = {};
     int prof_n = 0;
     bool prof_pending = false;
     cudaGraphExec_t graph = nullptr;   ///< the whole draft step captured once (slots=1, i8p head); null until captured
@@ -81,6 +83,12 @@ Dspine2Drafter::~Dspine2Drafter() {
         if (impl_->graph != nullptr) cudaGraphExecDestroy(impl_->graph);
         for (cudaEvent_t ev : impl_->prof_ev)
             if (ev != nullptr) cudaEventDestroy(ev);
+        for (auto& pair : impl_->qsa_ev)
+            for (cudaEvent_t ev : pair)
+                if (ev != nullptr) cudaEventDestroy(ev);
+        for (auto& pair : impl_->gdn_ev)
+            for (cudaEvent_t ev : pair)
+                if (ev != nullptr) cudaEventDestroy(ev);
         for (void* p : impl_->allocs) cudaFree(p);
         delete impl_;
         impl_ = nullptr;
@@ -289,6 +297,12 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (off > (32ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
     for (cudaEvent_t& ev : im->prof_ev)
         if (cudaEventCreate(&ev) != cudaSuccess) { ev = nullptr; break; }
+    for (auto& pair : im->qsa_ev)
+        for (cudaEvent_t& ev : pair)
+            if (cudaEventCreate(&ev) != cudaSuccess) ev = nullptr;
+    for (auto& pair : im->gdn_ev)
+        for (cudaEvent_t& ev : pair)
+            if (cudaEventCreate(&ev) != cudaSuccess) ev = nullptr;
     cudaDeviceSynchronize();
     return true;
 }
@@ -427,8 +441,10 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 kvc.page_table = qr.page_table;
                 kvc.page_size = in.qsa_page_size;
                 kvc.mode = qr.mode; kvc.fp4 = qr.fp4; kvc.rot = qr.rot;
+                if (prof && im.qsa_ev[li][0] != nullptr) cudaEventRecord(im.qsa_ev[li][0], s);
                 d2_qsa_attn(im.q_grp, im.k_blk, im.v_blk, im.q_raw, kvc, in.qsa_sel[li] + (size_t) i * kKSel,
-                            in.qsa_cnt + i, L.qsa_sink_logits, im.ao_heads, im.stats, 1, 7, kKSel, s);
+                            in.qsa_cnt + i, L.qsa_sink_logits, im.ao_heads, im.stats, 1, 7, kKSel, s, im.logits7);
+                if (prof && im.qsa_ev[li][1] != nullptr) cudaEventRecord(im.qsa_ev[li][1], s);
             }
             ok = ok && gemm(im.ao_heads, L.qsa_o_proj, im.ao, 7, 4096, H);
             if (li >= 2 && ok) {
@@ -444,11 +460,13 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 } else {
                     ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
                 }
+                if (prof && im.gdn_ev[li - 2][0] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][0], s);
                 d2_gdn_reader(im.qd, im.zsrc, wy ? im.kbuf : nullptr, wy ? im.vbuf : nullptr, wy ? im.ab : nullptr,
                               L.gdn_conv_q, L.gdn_conv_kv, L.gdn_dt_bias, L.gdn_A_log, im.bnd_q, wy ? im.bnd_k : nullptr,
                               wy ? im.bnd_v : nullptr, in.gdn_bnd_valid + (size_t) i * 3, L.gdn_norm,
                               in.gdn_state[li - 2], in.gdn_state_slot_stride, in.gdn_state_head_stride,
                               in.gdn_slot + i, vp, im.gdn_ogated, 1, 7, wy ? 1 : 0, eps, s);
+                if (prof && im.gdn_ev[li - 2][1] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][1], s);
                 ok = ok && gemm(im.gdn_ogated, L.gdn_out_proj, im.go, 7, 4096, H);
                 d2_slat(im.stats, L.gate_s_down, L.gate_s_down_bias, im.slat, 7, s);
                 ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
@@ -645,6 +663,19 @@ void Dspine2Drafter::log_prof(double commit_ms, double sync_ms) {
     };
     const float entry = dt(0, 1);
     const float layers = dt(1, 2) + dt(13, 4) + dt(15, 6) + dt(17, 8) + dt(19, 10);
+    float qsa_ms = 0.0f, gdn_ms = 0.0f;
+    for (int li = 0; li < 5; ++li)
+        if (im.qsa_ev[li][0] != nullptr && im.qsa_ev[li][1] != nullptr) {
+            float d = 0.0f;
+            cudaEventElapsedTime(&d, im.qsa_ev[li][0], im.qsa_ev[li][1]);
+            qsa_ms += d;
+        }
+    for (int gi = 0; gi < 3; ++gi)
+        if (im.gdn_ev[gi][0] != nullptr && im.gdn_ev[gi][1] != nullptr) {
+            float d = 0.0f;
+            cudaEventElapsedTime(&d, im.gdn_ev[gi][0], im.gdn_ev[gi][1]);
+            gdn_ms += d;
+        }
     float qsp_head = 0.0f, qsp_emb = 0.0f, qsp_rest = 0.0f;
     for (int li = 0; li < 4; ++li) {
         qsp_head += dt(2 + li * 2, 3 + li * 2);
@@ -653,8 +684,9 @@ void Dspine2Drafter::log_prof(double commit_ms, double sync_ms) {
     }
     const float pass1 = dt(10, 20), topk = dt(20, 21), tail = dt(21, 22), total = dt(0, 22);
     basalt::log::info("basalt dspine2",
-                      "prof w%d: commit=%.2f sync=%.2f entry=%.2f layers=%.2f qsp_head=%.2f qsp_emb=%.2f qsp_rest=%.2f pass1=%.2f topk=%.2f tail=%.2f gpu=%.2f ms",
-                      im.prof_n, commit_ms, sync_ms, entry, layers, qsp_head, qsp_emb, qsp_rest, pass1, topk, tail, total);
+                      "prof w%d: commit=%.2f sync=%.2f entry=%.2f layers=%.2f(qsa=%.2f gdn=%.2f mm=%.2f) qsp_head=%.2f qsp_emb=%.2f qsp_rest=%.2f pass1=%.2f topk=%.2f tail=%.2f gpu=%.2f ms",
+                      im.prof_n, commit_ms, sync_ms, entry, layers, qsa_ms, gdn_ms, layers - qsa_ms - gdn_ms,
+                      qsp_head, qsp_emb, qsp_rest, pass1, topk, tail, total);
 }
 
 }  // namespace basalt::core

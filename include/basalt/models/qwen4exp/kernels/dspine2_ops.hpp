@@ -90,7 +90,7 @@ struct Dspine2KvCache {
 // Outputs ao_heads [rows][4096] bf16 (16 x 256) and stats [rows][32] f32 (16 sinks + 16 tanh(0.1 lse_kv)).
 void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
                  const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
-                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream);
+                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream, float* partials = nullptr);
 
 // ---- CLSM GDN reader ----
 // One call per drafter layer with a GDN map.  q_d [rows][2048] (16 heads of 128); z_src [rows][4096] (32 heads of 128);

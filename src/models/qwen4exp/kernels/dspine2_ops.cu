@@ -341,20 +341,21 @@ __global__ void qsa_prep_k(const uint16_t* q_raw, const uint16_t* k_raw, const u
 
 // ---- QSA cache decoding (fp16 / int8 / NVFP4 / Q4_0 / k8v4 / k8v5) ----
 __device__ __forceinline__ float f16v(uint16_t h) { return __half2float(__ushort_as_half(h)); }
-// E2M1 code (sign bit 3) to its value
+__device__ static constexpr float kE2m1Lut[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                                   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+// E2M1 code (sign bit 3) to its value (LUT: no exp2f in the KV inner loop).
 __device__ __forceinline__ float e2m1v(int n) {
-    const int e = (n >> 1) & 3, m = n & 1;
-    const float mag = e == 0 ? 0.5f * (float) m : (1.0f + 0.5f * (float) m) * exp2f((float) (e - 1));
-    return (n & 8) ? -mag : mag;
+    return kE2m1Lut[n & 15];
 }
-// E4M3FN byte to its value (NaN encodings read 0)
+// E4M3FN byte to its value (bit construction: no exp2f; NaN encodings read 0).
 __device__ __forceinline__ float e4m3v(int b) {
     const int e = (b >> 3) & 15, m = b & 7;
-    float mag;
-    if (e == 0) mag = (float) m * 0.001953125f;
-    else if (e == 15 && m == 7) mag = 0.0f;
-    else mag = (1.0f + 0.125f * (float) m) * exp2f((float) (e - 7));
-    return (b & 128) ? -mag : mag;
+    if (e == 0) {
+        const float mag = (float) m * 0.001953125f;
+        return (b & 128) ? -mag : mag;
+    }
+    if (e == 15 && m == 7) return 0.0f;
+    return __uint_as_float(((uint32_t) (b & 128) << 24) | ((uint32_t) (e + 120) << 23) | ((uint32_t) m << 20));
 }
 __device__ __forceinline__ float q4_block_at(const uint8_t* blk, int e, int fp4) {
     if (fp4) {
@@ -1134,9 +1135,173 @@ __global__ void qsa_curate_k(const int32_t* raw5, int64_t layer_stride, int pos,
 void d2_qsa_curate(const int32_t* raw5, int64_t layer_stride, int pos, int w_loc, int k_sel, int32_t* out5, void* stream) {
     qsa_curate_k<<<5, 1, 0, (cudaStream_t) stream>>>(raw5, layer_stride, pos, w_loc, k_sel, out5);
 }
+constexpr int kQsaSplits = 32;
+
+// Split-K prefix scan sharing every KV cell load across all 8 GQA query heads and all B<=7 rows of a KV head
+// (56x fewer KV cache reads than qsa_attn_k); warps 0..3 load K and 4..7 load V for 4 cells per batch.
+// partials layout: [M][2][kQsaSplits][8][B][258] = (mw, lw, ow[256]).
+__global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const int32_t* sel, const int32_t* cnt,
+                                 float* partials, int B, int K_SEL) {
+    __shared__ float sh_k[4][256];
+    __shared__ float sh_v[4][256];
+    __shared__ uint16_t sh_q[8][7][256];
+    __shared__ float sh_rot[256];
+    __shared__ int sh_valid[4];
+    const int mk = blockIdx.x, sp = blockIdx.y;
+    const int m = mk >> 1, kvh = mk & 1;
+    const int d = threadIdx.x, lane = d & 31, warp = d >> 5;
+    for (int w = 0; w < 8; ++w) {
+        for (int s = 0; s < B; ++s) {
+            const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + w) * 256;
+            if (kv.rot == 1) {
+                sh_rot[d] = bf2f(qrow[d]);
+                fwht256(sh_rot, d);
+                sh_q[w][s][d] = f2bf(sh_rot[d]);
+            } else {
+                sh_q[w][s][d] = qrow[d];
+            }
+        }
+    }
+    __syncthreads();
+    int n = cnt ? cnt[m] : K_SEL;
+    if (n > K_SEL) n = K_SEL;
+    const int chunk = (n + kQsaSplits - 1) / kQsaSplits;
+    const int k0 = sp * chunk;
+    const int k1 = k0 + chunk < n ? k0 + chunk : n;
+    const int32_t* selm = sel + (int64_t) m * K_SEL;
+    const bool ps_pow2 = kv.page_size > 0 && (kv.page_size & (kv.page_size - 1)) == 0;
+    const int ps_shift = __ffs(kv.page_size) - 1;
+    const int ps_mask = kv.page_size - 1;
+    float mw[7], lw[7], ow[7][8];
+#pragma unroll
+    for (int s = 0; s < 7; ++s) {
+        mw[s] = -1.0e30f;
+        lw[s] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ow[s][i] = 0.0f;
+    }
+    for (int kb = k0; kb < k1; kb += 4) {
+        const int cw = warp & 3, is_v = warp >> 2;
+        const int k = kb + cw;
+        const int cell = (k < k1) ? selm[k] : -1;
+        if (is_v == 0 && lane == 0) sh_valid[cw] = cell >= 0;
+        if (cell >= 0) {
+            const int page = ps_pow2 ? (cell >> ps_shift) : (cell / kv.page_size);
+            const int poff = ps_pow2 ? (cell & ps_mask) : (cell - page * kv.page_size);
+            const int phys = kv.page_table ? kv.page_table[page] : page;
+            const int64_t rw = (int64_t) (phys * 2 + kvh) * kv.page_size + poff;
+            float* dst = is_v ? sh_v[cw] : sh_k[cw];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[lane + i * 32] = kv_elem(kv, rw, lane + i * 32, is_v);
+        }
+        __syncthreads();
+        for (int c = 0; c < 4; ++c) {
+            if (!sh_valid[c]) continue;
+            float kv_r[8], vv_r[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kv_r[i] = sh_k[c][lane + i * 32];
+                vv_r[i] = sh_v[c][lane + i * 32];
+            }
+            for (int s = 0; s < B; ++s) {
+                float psum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) psum += bf2f(sh_q[warp][s][lane + i * 32]) * kv_r[i];
+                const float dot = warp_sum_all(psum) * 0.0625f;
+                const float mn = fmaxf(mw[s], dot);
+                const float a = expf(mw[s] - mn), p = expf(dot - mn);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) ow[s][i] = ow[s][i] * a + p * vv_r[i];
+                lw[s] = lw[s] * a + p;
+                mw[s] = mn;
+            }
+        }
+        __syncthreads();
+    }
+    const size_t base = (((size_t) (m * 2 + kvh) * kQsaSplits + sp) * 8 + warp) * (size_t) B;
+    for (int s = 0; s < B; ++s) {
+        float* out = partials + (base + s) * 258;
+        if (lane == 0) {
+            out[0] = mw[s];
+            out[1] = lw[s];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[2 + lane + i * 32] = ow[s][i];
+    }
+}
+
+__global__ void qsa_attn_merge_k(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk,
+                                 const uint16_t* q_raw, const float* partials, const float* sink,
+                                 uint16_t* ao_heads, float* stats, int B, int rot) {
+    __shared__ float red[8];
+    __shared__ float sh[256];
+    const int row = blockIdx.x, h = blockIdx.y;
+    const int m = row / B, s = row % B;
+    const int kvh = h >> 3, gsub = h & 7;
+    const int d = threadIdx.x;
+    const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + gsub) * 256;
+    const float qv = bf2f(qrow[d]);
+    float mpre = -1.0e30f, lpre = 0.0f, opre = 0.0f;
+    for (int sp = 0; sp < kQsaSplits; ++sp) {
+        const size_t idx = ((((size_t) (m * 2 + kvh) * kQsaSplits + sp) * 8 + gsub) * (size_t) B + s) * 258;
+        const float lw_k = partials[idx + 1];
+        if (lw_k <= 0.0f) continue;
+        const float mw_k = partials[idx];
+        const float mn = fmaxf(mpre, mw_k);
+        const float a = expf(mpre - mn), b = expf(mw_k - mn);
+        opre = opre * a + partials[idx + 2 + d] * b;
+        lpre = lpre * a + lw_k * b;
+        mpre = mn;
+    }
+    const float lse_pre = lpre > 0.0f ? mpre + logf(lpre) : -1.0e30f;
+    if (lpre > 0.0f) opre /= lpre;
+    if (rot == 1 || rot == 2) {
+        sh[d] = opre;
+        fwht256(sh, d);
+        opre = sh[d];
+    }
+    float mblk = -1.0e30f, lblk = 0.0f, oblk = 0.0f;
+    for (int j = 0; j <= s; ++j) {
+        const int64_t g2 = (int64_t) (m * 2 + kvh) * B + j;
+        const float dot = block_sum(qv * bf2f(k_blk[g2 * 256 + d]) * 0.0625f, red);
+        const float mn = fmaxf(mblk, dot);
+        const float a = expf(mblk - mn), p = expf(dot - mn);
+        oblk = oblk * a + p * bf2f(v_blk[g2 * 256 + d]);
+        lblk = lblk * a + p;
+        mblk = mn;
+    }
+    const float lse_blk = mblk + logf(lblk);
+    oblk /= lblk;
+    float lse_kv;
+    if (lse_pre > -1.0e20f) {
+        const float mx = fmaxf(lse_pre, lse_blk);
+        lse_kv = mx + logf(expf(lse_pre - mx) + expf(lse_blk - mx));
+    } else {
+        lse_kv = lse_blk;
+    }
+    const float sk = sink[h];
+    const float lse_all_m = fmaxf(lse_kv, sk);
+    const float lse_all = lse_all_m + logf(expf(lse_kv - lse_all_m) + expf(sk - lse_all_m));
+    const float w_pre = lse_pre > -1.0e20f ? expf(lse_pre - lse_all) : 0.0f;
+    const float w_blk = expf(lse_blk - lse_all);
+    const float gate = bf2f(q_raw[(int64_t) row * 8192 + (int64_t) h * 512 + 256 + d]);
+    ao_heads[(int64_t) row * 4096 + (int64_t) h * 256 + d] = f2bf((w_pre * opre + w_blk * oblk) * sigf(gate));
+    if (d == 0) {
+        stats[(int64_t) row * 32 + h] = sigf(sk - lse_kv);
+        stats[(int64_t) row * 32 + 16 + h] = 2.0f * sigf(0.2f * lse_kv) - 1.0f;
+    }
+}
+
 void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
                  const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
-                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream) {
+                 uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream, float* partials) {
+    if (partials != nullptr && B <= 7) {
+        qsa_attn_split_k<<<dim3((unsigned) (2 * M), kQsaSplits), 256, 0, (cudaStream_t) stream>>>(
+            q_grp, kv, sel, cnt, partials, B, k_sel);
+        qsa_attn_merge_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(
+            q_grp, k_blk, v_blk, q_raw, partials, sink, ao_heads, stats, B, kv.rot);
+        return;
+    }
     qsa_attn_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(q_grp, k_blk, v_blk, q_raw, kv, sel, cnt,
                                                                                sink, ao_heads, stats, B, k_sel);
 }
