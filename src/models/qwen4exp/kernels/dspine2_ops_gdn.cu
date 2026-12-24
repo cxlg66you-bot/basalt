@@ -128,15 +128,13 @@ __global__ void __launch_bounds__(128) gdn_reader_k(
     if (valid_prev[m] && slot[m] >= 0) {
         const int b_head = (hv & 1) * 16 + hk;
         const float* st = state + (size_t) slot[m] * ss_slot;
-        for (int s = 0; s < 7; ++s) {
-            float a = 0.0f, b = 0.0f;
-            for (int j = 0; j < 128; ++j) {
-                const float sv = st[((size_t) j * 32 + b_head) * 128 + d];
-                a += sh_q[s][j] * sv;
-                if (wy) b += sh_k[s][j] * sv;
+        for (int j = 0; j < 128; ++j) {
+            const float sv = st[((size_t) j * 32 + b_head) * 128 + d];
+#pragma unroll
+            for (int s = 0; s < 7; ++s) {
+                rq[s] += sh_q[s][j] * sv;
+                if (wy) rk[s] += sh_k[s][j] * sv;
             }
-            rq[s] = a;
-            rk[s] = b;
         }
     }
 

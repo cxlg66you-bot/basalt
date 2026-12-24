@@ -456,13 +456,27 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm(im.vact, hp.read_up, im.rup, 6, 384, H);
                 d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
                 d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
-                ok = ok && head_logits(im.hq, 6, im.logits_full);
-                d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
+                if (im.head->i8p() != nullptr) {
+                    d2_to_f32(im.hq, im.act_f32, (int64_t) 6 * H, s);
+                    kernels::w8a8_quantize(im.act_f32, im.key, H, 6, s);
+                    kernels::i8p_head_rows(im.head->i8p(), H, V, im.core_ids32, 8192, im.key, 6, im.core_logits, s);
+                } else {
+                    ok = ok && head_logits(im.hq, 6, im.logits_full);
+                    d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
+                }
                 ok = ok && gemm(im.hq, hp.cluster_router, im.crl, 6, H, 1024);
                 for (int r = 0; r < 6; ++r) d2_top2(im.crl + r * 1024, im.top2 + r * 2, s);
                 d2_cluster_select(im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6, s);
                 d2_clamp_ids(im.dyn_ids, 6 * 512, V, s);
-                d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
+                if (im.head->i8p() != nullptr) {
+                    for (int r = 0; r < 6; ++r) {
+                        kernels::w8a8_quantize(im.act_f32 + (size_t) r * H, im.key, H, 1, s);
+                        kernels::i8p_head_rows(im.head->i8p(), H, V, im.dyn_ids + (size_t) r * 512, 512, im.key, 1,
+                                               im.dyn_logits + (size_t) r * 512, s);
+                    }
+                } else {
+                    d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
+                }
                 d2_mask_neg_inf(im.dyn_logits, im.dyn_nov, 6 * 512, s);
                 d2_qsp_softmax(im.core_logits, im.dyn_logits, im.p_core, im.p_dyn, 6, 512, im.beta[li], s);
                 ok = ok && gemm_nn(im.p_core, im.emb_core, im.e_pred, 6, 8192, H);
@@ -494,16 +508,16 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         // 4. the tail walk
         for (int step = 0; step < 7 && ok; ++step) {
             if (step == 0) cudaMemcpyAsync(im.cur_tok, atok, 4, cudaMemcpyDeviceToDevice, s);
-            cudaStreamSynchronize(s);
-            int32_t tid = 0;
-            cudaMemcpy(&tid, im.cur_tok, 4, cudaMemcpyDeviceToHost);
-            if (tid < 0) tid = 0;
-            if (tid >= V) tid = V - 1;
             native_embed()->gather_dev(im.cur_tok, 1, im.e_f32, s);
             d2_to_bf16(im.e_f32, im.e_bf, H, s);
             if (im.head->i8p() != nullptr) {
-                d2_i8p_row(im.head->i8p(), V, tid, im.wrow, s);
+                d2_i8p_row_dev(im.head->i8p(), V, im.cur_tok, im.wrow, s);
             } else {
+                cudaStreamSynchronize(s);
+                int32_t tid = 0;
+                cudaMemcpy(&tid, im.cur_tok, 4, cudaMemcpyDeviceToHost);
+                if (tid < 0) tid = 0;
+                if (tid >= V) tid = V - 1;
                 kernels::iq_dequant_f32(im.head->type(),
                                         (const uint8_t*) im.head->weights() + (size_t) tid * im.head->row_bytes(), H,
                                         im.wrow, s);
@@ -528,8 +542,15 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
             d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);
             d2_to_bf16(im.xrow_f32, im.xrow_bf, H, s);
-            head_logits(im.xrow_bf, 1, im.logits1);
-            d2_cand_argmax(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, V, 1024, s);
+            if (im.head->i8p() != nullptr) {
+                d2_to_f32(im.xrow_bf, im.act_f32, H, s);
+                kernels::w8a8_quantize(im.act_f32, im.key, H, 1, s);
+                kernels::i8p_head_rows(im.head->i8p(), H, V, im.cand + step * 1024, 1024, im.key, 1, im.logits1, s);
+                d2_cand_argmax_dense(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, s);
+            } else {
+                head_logits(im.xrow_bf, 1, im.logits1);
+                d2_cand_argmax(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, V, 1024, s);
+            }
             cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
         }
     }

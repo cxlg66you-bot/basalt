@@ -28,6 +28,11 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return v;
 }
+__device__ __forceinline__ float warp_sum_all(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
 // Block sum over blockDim.x threads (<= 256); `red` has >= 8 floats; returns the sum to every thread.
 __device__ __forceinline__ float block_sum(float v, float* red) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = (blockDim.x + 31) >> 5;
@@ -416,40 +421,70 @@ __device__ __forceinline__ void fwht256(float* xs, int t) {
     __syncthreads();
 }
 
-// Prefix + block + sink attention: one block per (row, query head), thread d owns dimension d (256 threads).
+// Prefix + block + sink attention: one block per (row, query head), 8 warps split the prefix cells (no __syncthreads()
+// inside the cell loop; each lane reads one element per 32-value block so NVFP4/Q4/Q8 blocks are uniform per warp).
 __global__ void qsa_attn_k(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
                            Dspine2KvCache kv, const int32_t* sel, const int32_t* cnt, const float* sink,
                            uint16_t* ao_heads, float* stats, int B, int K_SEL) {
     __shared__ float red[8];
     __shared__ float sh[256];
+    __shared__ float sh_mw[8];
+    __shared__ float sh_lw[8];
+    __shared__ float sh_ow[8 * 256];
     const int row = blockIdx.x, h = blockIdx.y;
     const int m = row / B, s = row % B;
     const int kvh = h >> 3, gsub = h & 7;
     const int d = threadIdx.x;   // 0..255
+    const int lane = d & 31, warp = d >> 5;
     const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + gsub) * 256;
     const float qv = bf2f(qrow[d]);
-    float qp = qv;
+    sh[d] = qv;
     if (kv.rot == 1) {   // K stored rotated: prefix scores use the rotated query (block attention stays unrotated)
-        sh[d] = qv;
         fwht256(sh, d);
-        qp = sh[d];
+    } else {
+        __syncthreads();
     }
+    float qp_r[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qp_r[i] = sh[lane + i * 32];
     int n = cnt ? cnt[m] : K_SEL;
     if (n > K_SEL) n = K_SEL;
     const int32_t* selm = sel + (int64_t) m * K_SEL;
-    float mpre = -1.0e30f, lpre = 0.0f, opre = 0.0f;
-    for (int k = 0; k < n; ++k) {
+    float mw = -1.0e30f, lw = 0.0f;
+    float ow[8] = {};
+    for (int k = warp; k < n; k += 8) {
         const int cell = selm[k];
         if (cell < 0) continue;
         const int page = cell / kv.page_size, poff = cell - page * kv.page_size;
         const int phys = kv.page_table ? kv.page_table[page] : page;
         const int64_t rw = (int64_t) (phys * 2 + kvh) * kv.page_size + poff;
-        const float dot = block_sum(qp * kv_elem(kv, rw, d, 0) * 0.0625f, red);
-        const float mn = fmaxf(mpre, dot);
-        const float a = expf(mpre - mn), p = expf(dot - mn);
-        const float vv = kv_elem(kv, rw, d, 1);
-        opre = opre * a + p * vv;
-        lpre = lpre * a + p;
+        float psum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) psum += qp_r[i] * kv_elem(kv, rw, lane + i * 32, 0);
+        const float dot = warp_sum_all(psum) * 0.0625f;
+        const float mn = fmaxf(mw, dot);
+        const float a = expf(mw - mn), p = expf(dot - mn);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ow[i] = ow[i] * a + p * kv_elem(kv, rw, lane + i * 32, 1);
+        lw = lw * a + p;
+        mw = mn;
+    }
+    if (lane == 0) {
+        sh_mw[warp] = mw;
+        sh_lw[warp] = lw;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sh_ow[warp * 256 + lane + i * 32] = ow[i];
+    __syncthreads();
+    float mpre = -1.0e30f, lpre = 0.0f, opre = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        const float lw_k = sh_lw[w];
+        if (lw_k <= 0.0f) continue;
+        const float mw_k = sh_mw[w];
+        const float mn = fmaxf(mpre, mw_k);
+        const float a = expf(mpre - mn), b = expf(mw_k - mn);
+        opre = opre * a + sh_ow[w * 256 + d] * b;
+        lpre = lpre * a + lw_k * b;
         mpre = mn;
     }
     float lse_pre = lpre > 0.0f ? mpre + logf(lpre) : -1.0e30f;
@@ -739,24 +774,26 @@ __global__ void pfx7_attn_k(const uint16_t* qkv, float* k_buf, float* v_buf, con
     out[(int64_t) m * D + (int64_t) h * 128 + d] = f2bf(acc / l);
 }
 
-// The int8 head's row `row` dequantized: code * row scale.
-__global__ void i8p_row_k(const uint8_t* planes, int64_t n_out, int row, float* out) {
+// The int8 head's row `row` (or clamped `*row_ptr`) dequantized: code * row scale.
+__global__ void i8p_row_k(const uint8_t* planes, int64_t n_out, int row, const int32_t* row_ptr, float* out) {
+    __shared__ uint32_t q[8];
     const int b = blockIdx.x;   // 0..63, 32 values each
     const int t = threadIdx.x;  // 0..31
-    if (t != 0) return;
-    const uint8_t* rp = planes + (size_t) row * i8p::kRowBytes;
-    i8p::Block blk;
-    blk.nib = *reinterpret_cast<const uint4*>(rp + i8p::nib_at(b));
-    blk.top = *reinterpret_cast<const uint2*>(rp + i8p::top_at(b));
-    blk.low = *reinterpret_cast<const uint2*>(rp + i8p::low_at(b));
-    uint32_t q[8];
-    i8p::codes(blk, q);
-    const float* scales = reinterpret_cast<const float*>(planes + (size_t) n_out * i8p::kIn);
-    const float s = scales[row];
-    for (int i = 0; i < 32; ++i) {
-        const int8_t c = (int8_t) ((q[i >> 2] >> ((i & 3) * 8)) & 0xff);
-        out[b * 32 + i] = (float) c * s;
+    int r = row_ptr ? *row_ptr : row;
+    if (r < 0) r = 0;
+    if (r >= n_out) r = (int) (n_out - 1);
+    if (t == 0) {
+        const uint8_t* rp = planes + (size_t) r * i8p::kRowBytes;
+        i8p::Block blk;
+        blk.nib = *reinterpret_cast<const uint4*>(rp + i8p::nib_at(b));
+        blk.top = *reinterpret_cast<const uint2*>(rp + i8p::top_at(b));
+        blk.low = *reinterpret_cast<const uint2*>(rp + i8p::low_at(b));
+        i8p::codes(blk, q);
     }
+    __syncthreads();
+    const float* scales = reinterpret_cast<const float*>(planes + (size_t) n_out * i8p::kIn);
+    const int8_t c = (int8_t) ((q[t >> 2] >> ((t & 3) * 8)) & 0xff);
+    out[b * 32 + t] = (float) c * scales[r];
 }
 
 __device__ __forceinline__ uint32_t order_key(float f) {
@@ -839,6 +876,35 @@ __global__ void cand_argmax_k(const float* logits, const int32_t* ids, int32_t* 
     if (tid == 0) {
         float b = -1.0e30f;
         int32_t t2 = 0;
+        for (int i = 0; i < nth; ++i)
+            if (bv[i] > b) {
+                b = bv[i];
+                t2 = bi[i];
+            }
+        out[r] = t2;
+    }
+}
+__global__ void cand_argmax_dense_k(const float* scores, const int32_t* ids, int32_t* out, int K) {
+    __shared__ float bv[256];
+    __shared__ int32_t bi[256];
+    const int r = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
+    const float* lr = scores + (int64_t) r * K;
+    const int32_t* cr = ids + (int64_t) r * K;
+    float best = -1.0e30f;
+    int32_t bt = cr[0];
+    for (int k = tid; k < K; k += nth) {
+        const float v = lr[k];
+        if (v > best) {
+            best = v;
+            bt = cr[k];
+        }
+    }
+    bv[tid] = best;
+    bi[tid] = bt;
+    __syncthreads();
+    if (tid == 0) {
+        float b = -1.0e30f;
+        int32_t t2 = cr[0];
         for (int i = 0; i < nth; ++i)
             if (bv[i] > b) {
                 b = bv[i];
@@ -994,7 +1060,10 @@ void d2_pfx7_attn(const uint16_t* qkv, float* k_buf, float* v_buf, const float* 
     pfx7_attn_k<<<dim3((unsigned) M, 16), 128, 0, (cudaStream_t) stream>>>(qkv, k_buf, v_buf, alibi, out, step, 2048);
 }
 void d2_i8p_row(const void* planes, int64_t n_out, int row, float* out, void* stream) {
-    i8p_row_k<<<64, 32, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, n_out, row, out);
+    i8p_row_k<<<64, 32, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, n_out, row, nullptr, out);
+}
+void d2_i8p_row_dev(const void* planes, int64_t n_out, const int32_t* row_ptr, float* out, void* stream) {
+    i8p_row_k<<<64, 32, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, n_out, 0, row_ptr, out);
 }
 void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K, void* stream) {
     topk_vocab_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, V, K);
@@ -1002,6 +1071,9 @@ void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K
 void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64_t rows, int K, int V, int64_t ids_ld,
                     void* stream) {
     cand_argmax_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, out, K, V, ids_ld);
+}
+void d2_cand_argmax_dense(const float* scores, const int32_t* ids, int32_t* out, int64_t rows, int K, void* stream) {
+    cand_argmax_dense_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(scores, ids, out, K);
 }
 void d2_alibi_table(float* out, int n_heads, int rows) {
     std::vector<float> v((size_t) n_heads * rows * rows);

@@ -126,6 +126,8 @@ void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K
 // The argmax token among the row's K candidate ids (cand [rows][K] int32): out[r] = cand[r][argmax_k logits[r][cand]].
 void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64_t rows, int K, int V, int64_t ids_ld,
                     void* stream);
+// Same, when scores [rows][K] holds only the K candidate logits densely (e.g. from i8p_head_rows).
+void d2_cand_argmax_dense(const float* scores, const int32_t* ids, int32_t* out, int64_t rows, int K, void* stream);
 
 // ---- tail corrector ----
 void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, const float* u, const uint16_t* en_w,
@@ -143,6 +145,8 @@ void d2_pfx7_attn(const uint16_t* qkv, float* k_buf, float* v_buf, const float* 
 // ---- head row dequantization (the pack's int8 head as bit planes) ----
 // out[d] = int8 code of row r of the i8p planes times the row scale, as float.
 void d2_i8p_row(const void* planes, int64_t n_out, int row, float* out, void* stream);
+// Same, reading and clamping the row index from device memory (avoids a host sync).
+void d2_i8p_row_dev(const void* planes, int64_t n_out, const int32_t* row_ptr, float* out, void* stream);
 
 // ---- small assembly helpers (dspine2_ops2.cu) ----
 void d2_taps6(const uint16_t* aux_prev, const uint16_t* h_prev, const uint8_t* valid, uint16_t* out, int D,
