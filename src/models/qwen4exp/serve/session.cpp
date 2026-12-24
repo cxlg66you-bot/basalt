@@ -122,18 +122,18 @@ bool Session::skip_draft_for_series(int rows) const {
 }
 
 int Session::max_lookup_window() const {
-    // Request storage must fit the widest round even if several slots were active at admission.
-    // DSpine2 drafts solo only (batch_spec stays false for it), so its window rides the solo branch.
-    if (e_.solo()) {
-        const int w = e_.mtp_on || e_.df_on || e_.dspine2.on() ? e_.S : 1;
+    // DSpine2 drafts through the solo path; its window is the drafter's block width whether the start ran
+    // one slot (the batch branch, batch_spec stays false for it) or none (the solo branch).
+    if (e_.dspine2.on()) {
         static bool dbg_logged = false;
         if (!dbg_logged) {
             dbg_logged = true;
-            basalt::log::info("basalt dspine2", "dbg max_lookup_window solo: mtp=%d df=%d ds=%d S=%d -> %d",
-                              (int) e_.mtp_on, (int) e_.df_on, (int) e_.dspine2.on(), e_.S, w);
+            basalt::log::info("basalt dspine2", "dbg max_lookup_window ds: S=%d solo_max_t=%d -> %d",
+                              e_.S, e_.ver.solo_max_t(), std::min(e_.S, e_.ver.solo_max_t()));
         }
-        return w;
+        return std::min(e_.S, e_.ver.solo_max_t());
     }
+    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
     return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
 }
 
