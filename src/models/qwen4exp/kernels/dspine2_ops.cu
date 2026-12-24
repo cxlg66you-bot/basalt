@@ -914,6 +914,119 @@ __global__ void cand_argmax_dense_k(const float* scores, const int32_t* ids, int
     }
 }
 
+// Pick one proposal from the K candidate scores: the argmax when p->drawn is false, else a sample at
+// p->temp/top_k/top_p from a uniform seeded by (p->seed, step). One block, one row, K <= 1024.
+__global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* out, int K,
+                            const Dspine2SampleParams* p, int step) {
+    const int tid = threadIdx.x;
+    if (!p->drawn) {   // greedy: the argmax over the K candidate scores
+        __shared__ float bv[1024];
+        __shared__ int32_t bi[1024];
+        bv[tid] = (tid < K) ? scores[tid] : -1.0e30f;
+        bi[tid] = tid;
+        __syncthreads();
+        if (tid == 0) {
+            float b = -1.0e30f;
+            int32_t bt = 0;
+            for (int i = 0; i < K; ++i)
+                if (bv[i] > b) {
+                    b = bv[i];
+                    bt = bi[i];
+                }
+            out[0] = ids[bt];
+        }
+        return;
+    }
+    const float inv_t = 1.0f / p->temp;
+    __shared__ float red[32];
+    __shared__ float prob[1024];
+    __shared__ int surv_idx[1024];
+    __shared__ float surv_p[1024];
+    __shared__ int n_surv;
+    const float v = (tid < K) ? scores[tid] * inv_t : -1.0e30f;
+    float m = v;
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((tid & 31) == 0) red[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        float w = red[0];
+        for (int i = 1; i < (K + 31) / 32; ++i) w = fmaxf(w, red[i]);
+        red[0] = w;
+    }
+    __syncthreads();
+    const float e = (tid < K) ? expf(v - red[0]) : 0.0f;
+    float s = e;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((tid & 31) == 0) red[tid >> 5] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float w = 0.0f;
+        for (int i = 0; i < (K + 31) / 32; ++i) w += red[i];
+        red[0] = w;
+    }
+    __syncthreads();
+    const float p_ = (tid < K) ? e / red[0] : 0.0f;
+    prob[tid] = p_;
+    if (tid == 0) n_surv = 0;
+    __syncthreads();
+    int rank = 0;
+    if (tid < K)
+        for (int j = 0; j < K; ++j)
+            if (prob[j] > p_) ++rank;
+    if (tid < K && (p->top_k <= 0 || rank < p->top_k)) {
+        const int pos = atomicAdd(&n_surv, 1);
+        surv_idx[pos] = tid;
+        surv_p[pos] = p_;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int n = n_surv;
+        if (n == 0) {
+            out[0] = ids[0];
+            return;
+        }
+        for (int i = 1; i < n; ++i) {   // insertion sort the survivors by probability, descending
+            const float kp = surv_p[i];
+            const int ki = surv_idx[i];
+            int j = i - 1;
+            while (j >= 0 && surv_p[j] < kp) {
+                surv_p[j + 1] = surv_p[j];
+                surv_idx[j + 1] = surv_idx[j];
+                --j;
+            }
+            surv_p[j + 1] = kp;
+            surv_idx[j + 1] = ki;
+        }
+        uint32_t h = p->seed ^ ((uint32_t) step * 2654435761u);
+        h ^= h >> 16;
+        h *= 0x7feb352du;
+        h ^= h >> 15;
+        h *= 0x846ca68bu;
+        h ^= h >> 16;
+        const float u = (float) (h & 0xffffffu) / 16777216.0f;
+        float mass = 0.0f;
+        int cutoff = n - 1;
+        for (int i = 0; i < n; ++i) {
+            mass += surv_p[i];
+            if (mass >= p->top_p) {
+                cutoff = i;
+                break;
+            }
+        }
+        const float target = u * mass;
+        float cum = 0.0f;
+        int picked = surv_idx[cutoff];
+        for (int i = 0; i <= cutoff; ++i) {
+            cum += surv_p[i];
+            if (target < cum) {
+                picked = surv_idx[i];
+                break;
+            }
+        }
+        out[0] = ids[picked];
+    }
+}
+
 int blocks_for(int64_t n, int t) { return (int) ((n + t - 1) / t); }
 
 }  // namespace
@@ -1076,6 +1189,10 @@ void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64
 }
 void d2_cand_argmax_dense(const float* scores, const int32_t* ids, int32_t* out, int64_t rows, int K, void* stream) {
     cand_argmax_dense_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(scores, ids, out, K);
+}
+void d2_cand_pick(const float* scores, const int32_t* ids, int32_t* out, int K, const Dspine2SampleParams* p, int step,
+                  void* stream) {
+    cand_pick_k<<<1, 1024, 0, (cudaStream_t) stream>>>(scores, ids, out, K, p, step);
 }
 void d2_alibi_table(float* out, int n_heads, int rows) {
     std::vector<float> v((size_t) n_heads * rows * rows);

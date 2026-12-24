@@ -23,6 +23,10 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
+namespace basalt::kernels {
+struct Dspine2SampleParams;   // defined in kernels/dspine2_ops.hpp; only a pointer is used here
+}
+
 // cudaStream_t without pulling the CUDA headers into the host-only config test (the same typedef cuda_runtime.h gives)
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
@@ -229,6 +233,9 @@ struct Dspine2Inputs {
     const int32_t* gdn_slot = nullptr;      ///< [slots]
     const uint16_t* gdn_bnd[3] = {};        ///< per drafter layer 2..4: [slots][3][2048] bf16 target GDN inputs
     const uint8_t* gdn_bnd_valid = nullptr; ///< [slots][3]
+    // The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes
+    // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax.
+    const basalt::kernels::Dspine2SampleParams* sample = nullptr;
 };
 
 class Dspine2Drafter {

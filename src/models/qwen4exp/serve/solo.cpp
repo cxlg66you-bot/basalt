@@ -468,6 +468,19 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     in.valid_prev = ds_zero_valid_dev;
     in.h_prev = ds_aux_dev + (size_t) 5 * H;
     in.aux_prev = ds_aux_dev;
+    // The tail walk's proposal draw, written to device memory so the captured graph reads it per draft: sampled
+    // requests draw at the target's temperature (scaled), greedy requests take the argmax.
+    basalt::kernels::Dspine2SampleParams sp{};
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
+        sp.drawn = 1;
+        sp.temp = solo_sp_.temperature * draw_scale;
+        sp.top_k = solo_sp_.top_k;
+        sp.top_p = solo_sp_.top_p;
+        sp.seed = (uint32_t) (solo_sp_.seed ^ ((uint64_t) pos * 2654435761u));
+    }
+    cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
+    in.sample = ds_sample_dev;
     // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
     // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
     basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,

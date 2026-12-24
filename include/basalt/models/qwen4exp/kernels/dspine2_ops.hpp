@@ -6,6 +6,16 @@
 
 namespace basalt::kernels {
 
+// The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes the
+// argmax, true samples at temp/top_k/top_p from a uniform seeded by (seed, step).
+struct Dspine2SampleParams {
+    int drawn = 0;
+    float temp = 0.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    uint32_t seed = 0;
+};
+
 // ---- conversions and element-wise rows ----
 void d2_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 void d2_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
@@ -128,6 +138,10 @@ void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64
                     void* stream);
 // Same, when scores [rows][K] holds only the K candidate logits densely (e.g. from i8p_head_rows).
 void d2_cand_argmax_dense(const float* scores, const int32_t* ids, int32_t* out, int64_t rows, int K, void* stream);
+// Pick one proposal from the K dense candidate scores: the argmax when p->drawn is false, else a sample at
+// p->temp/top_k/top_p from a uniform seeded by (p->seed, step). out receives the chosen candidate id.
+void d2_cand_pick(const float* scores, const int32_t* ids, int32_t* out, int K, const Dspine2SampleParams* p, int step,
+                  void* stream);
 
 // ---- tail corrector ----
 void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, const float* u, const uint16_t* en_w,

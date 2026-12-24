@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/engine.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
 #include "basalt/models/qwen4exp/decode/dspine2_capture.hpp"
+#include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
@@ -284,6 +285,7 @@ private:
     basalt::core::Dspine2Capture ds_cap{};
     int32_t* ds_cap_sel_dev{};
     int32_t* ds_qsa_cur_dev{};   ///< [5][2048] int32: the anchor row's curated QSA selection (local window + sparse)
+    basalt::kernels::Dspine2SampleParams* ds_sample_dev{};   ///< the tail walk's draw params, rewritten per draft
     uint16_t* ds_cap_gdn_dev{};
     float* ds_tap_dev{};
     uint16_t* ds_bnd_dev{};   ///< [2][3][2048] bf16: the last committed rows of GDN layers 34 and 38

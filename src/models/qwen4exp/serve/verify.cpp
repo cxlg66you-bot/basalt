@@ -284,6 +284,7 @@ int Engine::init_verify() {
         ds_cap.rows = rows;
         if (cudaMalloc((void**) &ds_cap_sel_dev, (size_t) 5 * rows * 2048 * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_qsa_cur_dev, (size_t) 5 * 2048 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_sample_dev, sizeof(basalt::kernels::Dspine2SampleParams)) != cudaSuccess ||
             cudaMalloc((void**) &ds_cap_gdn_dev, (size_t) 2 * rows * 2048 * 2) != cudaSuccess ||
             cudaMalloc((void**) &ds_tap_dev, (size_t) rows * 6 * 2048 * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_bnd_dev, (size_t) 2 * 3 * 2048 * 2) != cudaSuccess ||

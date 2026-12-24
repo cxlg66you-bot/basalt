@@ -571,7 +571,11 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_to_f32(im.xrow_bf, im.act_f32, H, s);
                 kernels::w8a8_quantize(im.act_f32, im.key, H, 1, s);
                 kernels::i8p_head_rows(im.head->i8p(), H, V, im.cand + step * 1024, 1024, im.key, 1, im.logits1, s);
-                d2_cand_argmax_dense(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, s);
+                // the pick kernel reads the draw params from device memory, so a captured graph replays it per draft
+                if (in.sample != nullptr)
+                    d2_cand_pick(im.logits1, im.cand + step * 1024, im.cur_tok, 1024, in.sample, step, s);
+                else
+                    d2_cand_argmax_dense(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, s);
             } else {
                 head_logits(im.xrow_bf, 1, im.logits1);
                 d2_cand_argmax(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, V, 1024, s);
