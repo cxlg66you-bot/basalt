@@ -293,6 +293,9 @@ public:
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
     bool commit_defer(int n_keep, std::string& err);
     bool commit_flush(std::string& err);
+    /// A launch on cs_ outside the solo windows follows the deferred commit graph (and its lazy layers, unless
+    /// `solo`). The solo drafter flushes then orders before drafting on a single GPU, instead of stalling the host.
+    void order_after_commit(bool solo = false);
     /// --exp commit_early: a one-row window's commit graph goes out right behind the window, before its results are
     /// read (its only row is always kept); the window's commit call then advances only the host's side.
     bool commit_early(std::string& err);
@@ -802,8 +805,6 @@ private:
     /// whole in its own form, its epoch marked finished and no lazy layer owed.
     bool settle_commit(std::string& err);
     bool commit_begun() const;                       ///< the begin kernel of the last async commit has run
-    /// a launch on cs_ outside the solo windows follows the async commit (and its lazy layers, unless `solo`)
-    void order_after_commit(bool solo = false);
     void apply_lazy();                               ///< the pending lazy layers on cm_, before commit_done_
     basalt::kernels::GdnCommitLayers commit_gdn_args() const;
     basalt::kernels::GdnCommitLayers commit_gdn_layer(int64_t gdn_index) const;   ///< one GDN layer's commit
