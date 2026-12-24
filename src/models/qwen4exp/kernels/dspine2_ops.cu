@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
 
 #include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1027,11 +1028,33 @@ int blocks_for(int64_t n, int t) { return (int) ((n + t - 1) / t); }
 
 }  // namespace
 
+__global__ void bf16_to_q8_1_k(const uint16_t* __restrict__ x, uint8_t* __restrict__ y, int n_in) {
+    const int i = int(blockIdx.x) * kThreads + int(threadIdx.x);
+    if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
+    const int row = int(blockIdx.y);
+    const float xi = bf2f(x[(size_t) row * n_in + i]);
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    const size_t blk = ((size_t) row * (n_in >> 5) + (i >> 5)) * 36;
+    y[blk + 4 + (i & 31)] = (uint8_t) q;
+    if ((i & 31) == 0) *reinterpret_cast<half2*>(y + blk) = q8_1_ds(d, sum);
+}
+
 void d2_to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
     to_f32_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);
 }
 void d2_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
     to_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);
+}
+void d2_bf16_to_q8_1(const uint16_t* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+    bf16_to_q8_1_k<<<dim3((unsigned) blocks_for(n_in, kThreads), (unsigned) ncols), kThreads, 0, (cudaStream_t) stream>>>(
+        x, (uint8_t*) x_q8_1, n_in);
 }
 void d2_i64_to_i32(const int64_t* x, int32_t* y, int64_t n, void* stream) {
     i64_to_i32_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);

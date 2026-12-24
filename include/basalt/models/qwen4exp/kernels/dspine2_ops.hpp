@@ -19,6 +19,7 @@ struct Dspine2SampleParams {
 // ---- conversions and element-wise rows ----
 void d2_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 void d2_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
+void d2_bf16_to_q8_1(const uint16_t* x, void* x_q8_1, int n_in, int ncols, void* stream);
 void d2_i64_to_i32(const int64_t* x, int32_t* y, int64_t n, void* stream);
 void d2_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n, void* stream);
 void d2_add_to_f32(const uint16_t* a, const uint16_t* b, float* out, int64_t n, void* stream);

@@ -6,6 +6,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
@@ -14,6 +15,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -27,9 +29,6 @@ struct Dspine2Drafter::Impl {
     std::vector<void*> allocs;
     uint16_t *aux_norm5 = nullptr, *probs5x6 = nullptr, *emb_core = nullptr;
     int32_t* core_ids32 = nullptr;
-    uint16_t* w_ena[4] = {};
-    uint16_t* w_hna[4] = {};
-    uint16_t* ab_w[5] = {};
     float *qsp_alibi = nullptr, *tail_alibi = nullptr;
     float beta[4] = {}, rscale[4] = {}, sscale[4] = {}, wscale[4] = {};
     // scratch
@@ -55,7 +54,7 @@ struct Dspine2Drafter::Impl {
     uint16_t* innov = nullptr;
     uint16_t *xrow_bf = nullptr, *cat = nullptr, *in_lat = nullptr, *in_delta = nullptr, *m_out = nullptr, *hn_t = nullptr;
     uint16_t *gu_g = nullptr, *gu_u = nullptr, *sw = nullptr, *swd = nullptr, *mn = nullptr;
-    float* act_f32 = nullptr;
+    float *act_f32 = nullptr, *out_f32 = nullptr, *gu_g_f32 = nullptr, *gu_u_f32 = nullptr;
     void* xq = nullptr;
     void* key = nullptr;
     cudaEvent_t prof_ev[23] = {};
@@ -144,28 +143,7 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         cudaFree(tmp);
         im->allocs.back() = nullptr;   // freed; keep the slot harmlessly (cudaFree(nullptr) is a no-op)
     }
-    for (int li = 0; li < 4; ++li) {
-        im->w_ena[li] = (uint16_t*) alloc(2560ull * H * 2);
-        im->w_hna[li] = (uint16_t*) alloc(1536ull * H * 2);
-        if (!im->w_ena[li] || !im->w_hna[li]) return false;
-        uint16_t* e = im->w_ena[li];
-        cudaMemcpy(e, wts_.pfx_k, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(e + 512ull * H, wts_.pfx_v, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(e + 1024ull * H, wts_.adj_v, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(e + 1536ull * H, wts_.gate_e, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(e + 2048ull * H, wts_.hops[li].steer_e_proj, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        uint16_t* n = im->w_hna[li];
-        cudaMemcpy(n, wts_.pfx_q, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(n + 512ull * H, wts_.gate_q, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(n + 1024ull * H, wts_.hops[li].ctx_mod, 512ull * H * 2, cudaMemcpyDeviceToDevice);
-    }
-    for (int li : {3, 4}) {
-        im->ab_w[li] = (uint16_t*) alloc(64ull * H * 2);
-        if (!im->ab_w[li]) return false;
-        cudaMemcpy(im->ab_w[li], wts_.layers[li].gdn_in_proj_a, 32ull * H * 2, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(im->ab_w[li] + 32ull * H, wts_.layers[li].gdn_in_proj_b, 32ull * H * 2, cudaMemcpyDeviceToDevice);
-    }
-    // host scalars and the ALiBi tables
+    // host scalars and the ALiBi tables (w_ena/w_hna/gdn_ab are pre-concatenated in load() as kNativeI8Row)
     {
         float raw[4], rr[4], ss[4], ws[4];
         cudaMemcpy(raw, wts_.raw_inv_temp, 16, cudaMemcpyDeviceToHost);
@@ -186,7 +164,7 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     }
     // scratch (one sequence = 7 rows; e_rows removed via fused gather_weighted_add)
     const int V = (int) n_vocab;
-    uint8_t* sc = (uint8_t*) alloc(64ull << 20);
+    uint8_t* sc = (uint8_t*) alloc(32ull << 20);
     if (sc == nullptr) return false;
     size_t off = 0;
     auto take = [&](size_t bytes) -> void* {
@@ -301,10 +279,14 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     im->xrow_bf = (uint16_t*) take(H * 2);
     im->wrow = (float*) take(H * 4);
     im->act_f32 = (float*) take(7 * H * 4);
-    const size_t xq_bytes = std::max(kernels::native_q8_1_bytes(H, 7), (size_t) 7 * H * 8 + 4096);
+    im->out_f32 = (float*) take(7 * 12288 * 4);
+    im->gu_g_f32 = (float*) take(2048 * 4);
+    im->gu_u_f32 = (float*) take(2048 * 4);
+    const size_t xq_bytes =
+        std::max({kernels::native_q8_1_bytes(6144, 7), kernels::native_q8_1_bytes(6 * H, 1), (size_t) 7 * H * 8 + 4096});
     im->xq = take(xq_bytes);
     im->key = take(256);
-    if (off > (64ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
+    if (off > (32ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
     for (cudaEvent_t& ev : im->prof_ev)
         if (cudaEventCreate(&ev) != cudaSuccess) { ev = nullptr; break; }
     cudaDeviceSynchronize();
@@ -317,13 +299,39 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     const float eps = c_.eps;
     const uint16_t* w = nullptr;
     (void) w;
-    auto gemm = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
+    auto gemm_bf16 = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
         const float one = 1.0f, zero = 0.0f;
         cublasSetStream(im.blas, s);
         const cublasStatus_t st = cublasGemmEx(im.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &one, wt, CUDA_R_16BF, k,
                                                x, CUDA_R_16BF, k, &zero, y, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F,
                                                CUBLAS_GEMM_DEFAULT);
         return st == CUBLAS_STATUS_SUCCESS;
+    };
+    auto gemm_i8_multi = [&](const uint16_t* x, int rows, int k, const kernels::I8RowMat* mats, uint16_t* const* outs,
+                             int nm) -> bool {
+        kernels::d2_bf16_to_q8_1(x, im.xq, k, rows, s);
+        if (rows <= 3) kernels::native_i8row_mmvq_multi(mats, nm, im.xq, k, rows, s);
+        else kernels::native_i8row_mmvq_tiles_multi(mats, nm, im.xq, k, rows, s);
+        for (int m = 0; m < nm; ++m) kernels::d2_to_bf16(mats[m].y, outs[m], (int64_t) rows * mats[m].n_out, s);
+        return true;
+    };
+    auto gemm = [&](const uint16_t* x, const int8_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
+        const kernels::I8RowMat m{wt, im.out_f32, n};
+        return gemm_i8_multi(x, rows, k, &m, &y, 1);
+    };
+    auto gemm2 = [&](const uint16_t* x, const int8_t* w0, uint16_t* y0, int n0, const int8_t* w1, uint16_t* y1, int n1,
+                     int rows, int k) -> bool {
+        const kernels::I8RowMat m[2] = {{w0, im.out_f32, n0}, {w1, im.out_f32 + (size_t) rows * n0, n1}};
+        uint16_t* ys[2] = {y0, y1};
+        return gemm_i8_multi(x, rows, k, m, ys, 2);
+    };
+    auto gemm3 = [&](const uint16_t* x, const int8_t* w0, uint16_t* y0, int n0, const int8_t* w1, uint16_t* y1, int n1,
+                     const int8_t* w2, uint16_t* y2, int n2, int rows, int k) -> bool {
+        const kernels::I8RowMat m[3] = {{w0, im.out_f32, n0},
+                                        {w1, im.out_f32 + (size_t) rows * n0, n1},
+                                        {w2, im.out_f32 + (size_t) rows * (n0 + n1), n2}};
+        uint16_t* ys[3] = {y0, y1, y2};
+        return gemm_i8_multi(x, rows, k, m, ys, 3);
     };
     auto gemm_nn = [&](const uint16_t* a, const uint16_t* b, uint16_t* y, int rows, int k, int n) -> bool {
         // y [rows][n] = a [rows][k] (row-major) @ b [k][n] (row-major)
@@ -348,13 +356,14 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     using namespace kernels;
     using namespace dspine2;
     const bool prof = in.slots == 1 && im.prof_ev[22] != nullptr &&
-                      (im.prof_n == 1 || im.prof_n == 16 || (im.prof_n > 0 && (im.prof_n & 63) == 0));
+                      (im.prof_n == 0 || im.prof_n == 16 || (im.prof_n > 0 && (im.prof_n & 63) == 0));
     ++im.prof_n;
     im.prof_pending = false;
     auto mark = [&](int k) {
         if (prof) cudaEventRecord(im.prof_ev[k], s);
     };
     auto body = [&]() -> bool {
+    const kernels::PdlScope pdl(true, true);
     mark(0);
     bool ok = true;
     for (int i = 0; i < in.slots && ok; ++i) {
@@ -379,8 +388,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         ok = ok && gemm(im.si_cat, wts_.slot_init_down, im.si_lat, 1, 2 * H, 6 * 512);
         d2_silu_bf16(im.si_lat, im.si_lat, 6 * 512, s);
         for (int j = 0; j < 6 && ok; ++j)
-            ok = ok && gemm_nn(im.si_lat + j * 512, wts_.slot_init_up + (size_t) j * 512 * H, im.tail_delta + j * H, 1,
-                               512, H);
+            ok = ok && gemm(im.si_lat + j * 512, wts_.slot_init_up_t[j], im.tail_delta + j * H, 1, 512, H);
         d2_taps6(aux, hprev, vp, im.taps6, H, s);
         ok = ok && gemm(im.taps6, wts_.context_proj, im.base_ctx, 1, 6 * H, H);
         d2_ctx5(im.base_ctx, im.taps6, im.probs5x6, im.raw_ctx5, H, s);
@@ -399,14 +407,12 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             ok = ok && gemm(im.hn, L.attn_conv_proj, im.ak, 7, H, 512);
             d2_conv2_prep(im.hn, im.ak, L.attn_conv_base, im.hn_conv, 1, H, s);
             if (li == 0) {
-                ok = ok && gemm(im.hn_conv, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
-                     gemm(im.hn_conv, L.qsa_k_proj, im.k_raw, 7, H, 512) &&
-                     gemm(im.hn_conv, L.qsa_v_proj, im.v_raw, 7, H, 512);
+                ok = ok && gemm3(im.hn_conv, L.qsa_q_proj, im.q_raw, 8192, L.qsa_k_proj, im.k_raw, 512,
+                                 L.qsa_v_proj, im.v_raw, 512, 7, H);
             } else {
                 d2_steer_add(im.hn_conv, im.qsteer, im.hq_in, im.hkv_in, (int64_t) 7 * H, s);
                 ok = ok && gemm(im.hq_in, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
-                     gemm(im.hkv_in, L.qsa_k_proj, im.k_raw, 7, H, 512) &&
-                     gemm(im.hkv_in, L.qsa_v_proj, im.v_raw, 7, H, 512);
+                     gemm2(im.hkv_in, L.qsa_k_proj, im.k_raw, 512, L.qsa_v_proj, im.v_raw, 512, 7, H);
             }
             d2_qsa_prep(im.q_raw, im.k_raw, im.v_raw, apos, L.qsa_q_norm, L.qsa_k_norm, L.qsa_q_scale, im.q_grp,
                         im.k_blk, im.v_blk, 1, 7, eps, s);
@@ -430,13 +436,13 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm(im.hq_in, L.gdn_q_proj, im.qd, 7, H, 2048) &&
                      gemm(im.hn_conv, L.gdn_in_proj_z, im.zsrc, 7, H, 4096);
                 const uint16_t* bnd = in.gdn_bnd[li - 2] + (size_t) i * 3 * H;
-                ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
                 if (wy) {
-                    ok = ok && gemm(im.hn_conv, L.gdn_kv_proj, im.kbuf, 7, H, 2048) &&
-                         gemm(im.hn_conv, L.gdn_kv_proj + (size_t) 2048 * H, im.vbuf, 7, H, 4096) &&
-                         gemm(im.hn_conv, im.ab_w[li], im.ab, 7, H, 64) &&
-                         gemm(bnd, L.gdn_kv_proj, im.bnd_k, 3, H, 2048) &&
-                         gemm(bnd, L.gdn_kv_proj + (size_t) 2048 * H, im.bnd_v, 3, H, 4096);
+                    ok = ok && gemm3(im.hn_conv, L.gdn_k_proj, im.kbuf, 2048, L.gdn_v_proj, im.vbuf, 4096,
+                                     L.gdn_ab, im.ab, 64, 7, H) &&
+                         gemm3(bnd, L.gdn_q_proj, im.bnd_q, 2048, L.gdn_k_proj, im.bnd_k, 2048,
+                               L.gdn_v_proj, im.bnd_v, 4096, 3, H);
+                } else {
+                    ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
                 }
                 d2_gdn_reader(im.qd, im.zsrc, wy ? im.kbuf : nullptr, wy ? im.vbuf : nullptr, wy ? im.ab : nullptr,
                               L.gdn_conv_q, L.gdn_conv_kv, L.gdn_dt_bias, L.gdn_A_log, im.bnd_q, wy ? im.bnd_k : nullptr,
@@ -447,7 +453,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_slat(im.stats, L.gate_s_down, L.gate_s_down_bias, im.slat, 7, s);
                 ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
                 d2_lat_g(im.hd, im.slat, im.latg, 7 * 128, s);
-                ok = ok && gemm(im.latg, L.gate_up, im.dyng, 7, 128, H);
+                ok = ok && gemm_bf16(im.latg, L.gate_up, im.dyng, 7, 128, H);
             }
             // o_adapt: ao += linear(silu(linear(ao, down)), up)
             ok = ok && gemm(im.ao, L.qsa_o_adapt_down, im.adapt_tmp, 7, H, 256);
@@ -460,8 +466,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             // MLP
             ok = ok && gemm(im.hn, L.mlp_conv_proj, im.ak, 7, H, 512);
             d2_conv2_prep(im.hn, im.ak, L.mlp_conv_base, im.hn_conv, 1, H, s);
-            ok = ok && gemm(im.hn_conv, L.mlp_gate, im.gbuf, 7, H, 6144) &&
-                 gemm(im.hn_conv, L.mlp_up, im.ubuf, 7, H, 6144);
+            ok = ok && gemm2(im.hn_conv, L.mlp_gate, im.gbuf, 6144, L.mlp_up, im.ubuf, 6144, 7, H);
             d2_swiglu_bf16(im.gbuf, im.ubuf, im.gbuf, 7 * 6144, s);
             ok = ok && gemm(im.gbuf, L.mlp_down, im.mo, 7, 6144, H);
             if (li < 4) {
@@ -470,10 +475,9 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 // QSP bridge hop
                 const HopWeights& hp = wts_.hops[li];
                 d2_rmsnorm_snd6(im.h, hp.read_norm, im.hq_n, H, eps, s);
-                ok = ok && gemm(im.hq_n, hp.read_gate, im.rg, 6, H, 384) &&
-                     gemm(im.hq_n, hp.read_down, im.rd, 6, H, 384);
+                ok = ok && gemm2(im.hq_n, hp.read_gate, im.rg, 384, hp.read_down, im.rd, 384, 6, H);
                 d2_swiglu_bf16(im.rg, im.rd, im.vact, 6 * 384, s);
-                ok = ok && gemm(im.vact, hp.read_up, im.rup, 6, 384, H);
+                ok = ok && gemm_bf16(im.vact, hp.read_up, im.rup, 6, 384, H);
                 d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
                 d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
                 if (im.head->i8p() != nullptr) {
@@ -506,9 +510,9 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 cudaMemcpyAsync(im.e_in7, im.ea, H * 2, cudaMemcpyDeviceToDevice, s);
                 cudaMemcpyAsync(im.e_in7 + H, im.e_pred, 6 * H * 2, cudaMemcpyDeviceToDevice, s);
                 d2_rmsnorm_bf16(im.e_in7, hp.emb_norm, im.en7, 7, H, eps, s);
-                ok = ok && gemm(im.en7, im.w_ena[li], im.en_all, 7, H, 2560);
+                ok = ok && gemm(im.en7, hp.w_ena, im.en_all, 7, H, 2560);
                 d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, s);
-                ok = ok && gemm(im.hn7, im.w_hna[li], im.hn_all, 7, H, 1536);
+                ok = ok && gemm(im.hn7, hp.w_hna, im.hn_all, 7, H, 1536);
                 d2_qsp_attn(im.hn_all, im.en_all, im.qsp_alibi, im.agg, 1, s);
                 d2_qsp_gate(im.hn_all, im.en_all, im.agg, wts_.gate_biases + li * 512,
                             wts_.rec_gate_biases + (li > 0 ? li - 1 : 0) * 512, im.u, im.umod, im.steer_in, 1,
@@ -552,17 +556,22 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                              s);
             ok = ok && gemm(im.innov, wts_.innov_down, im.vact, 1, H + 512, 384);
             d2_silu_bf16(im.vact, im.vact, 384, s);
-            ok = ok && gemm(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
+            ok = ok && gemm_bf16(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
             d2_tail_finish(im.hn + (size_t) step * H, im.in_delta, wts_.tail_h_norm, im.m_out, im.hn_t, im.cat, 1, H,
                            eps, s);
-            ok = ok && gemm(im.cat, wts_.tail_gate, im.gu_g, 1, 3 * H, 2048) &&
-                 gemm(im.cat, wts_.tail_up, im.gu_u, 1, 3 * H, 2048);
-            d2_swiglu_bf16(im.gu_g, im.gu_u, im.sw, 2048, s);
-            ok = ok && gemm(im.sw, wts_.tail_down, im.swd, 1, 2048, H);
+            // fused tail SwiGLU + down projection: cat -> q8_1 -> (gate, up) -> swiglu_down -> bf16
+            d2_bf16_to_q8_1(im.cat, im.xq, 3 * H, 1, s);
+            const I8RowMat tgu[2] = {{wts_.tail_gate, im.gu_g_f32, 2048}, {wts_.tail_up, im.gu_u_f32, 2048}};
+            native_i8row_mmvq_multi(tgu, 2, im.xq, 3 * H, 1, s);
+            native_i8row_swiglu_down(im.gu_g_f32, im.gu_u_f32, wts_.tail_down, im.out_f32, 2048, H, 1, s);
+            d2_to_bf16(im.out_f32, im.swd, H, s);
             d2_add_and_rmsnorm(im.m_out, im.swd, wts_.tail_pfx_norm, im.mn, 1, H, eps, s);
-            ok = ok && gemm(im.mn, wts_.tail_pfx_q, im.qkv, 1, H, H) &&
-                 gemm(im.mn, wts_.tail_pfx_k, im.qkv + H, 1, H, H) &&
-                 gemm(im.mn, wts_.tail_pfx_v, im.qkv + 2 * H, 1, H, H);
+            d2_bf16_to_q8_1(im.mn, im.xq, H, 1, s);
+            const I8RowMat tpqkv[3] = {{wts_.tail_pfx_q, im.out_f32, H},
+                                       {wts_.tail_pfx_k, im.out_f32 + H, H},
+                                       {wts_.tail_pfx_v, im.out_f32 + 2 * H, H}};
+            native_i8row_mmvq_multi(tpqkv, 3, im.xq, H, 1, s);
+            d2_to_bf16(im.out_f32, im.qkv, 3 * H, s);
             d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
             d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);
