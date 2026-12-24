@@ -1066,7 +1066,9 @@ void d2_i8p_row_dev(const void* planes, int64_t n_out, const int32_t* row_ptr, f
     i8p_row_k<<<64, 32, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, n_out, 0, row_ptr, out);
 }
 void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K, void* stream) {
-    topk_vocab_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, V, K);
+    // 1024 threads: the radix select scans the whole vocabulary four times per row, and seven rows on seven
+    // blocks otherwise leave the card mostly idle.
+    topk_vocab_k<<<(unsigned) rows, 1024, 0, (cudaStream_t) stream>>>(logits, ids, V, K);
 }
 void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64_t rows, int K, int V, int64_t ids_ld,
                     void* stream) {
