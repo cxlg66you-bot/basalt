@@ -26,7 +26,8 @@ bool fnum(const Json& m, const char* k, float& out) {
 }
 
 // The int array at `key` of `m`: its size and every value in [lo, hi].  False with `err` when it is not one.
-bool int_array(const Json& m, const char* key, size_t want, int lo, int hi, std::vector<int>& out, std::string& err) {
+bool int_array(const Json& m, const char* key, size_t want, int lo, int hi, std::vector<int>& out, std::string& err,
+               bool null_minus1 = false) {
     const Json* a = m.get(key);
     if (a == nullptr || !a->is_array() || a->count != want || a->items.size() != want) {
         err = std::string("dspine2: meta.dspine2.") + key + " is not an array of " + std::to_string(want) + " layers";
@@ -34,6 +35,10 @@ bool int_array(const Json& m, const char* key, size_t want, int lo, int hi, std:
     }
     out.clear();
     for (const Json& x : a->items) {
+        if (x.type == Json::Type::Null && null_minus1) {
+            out.push_back(-1);
+            continue;
+        }
         if (x.type != Json::Type::Int || x.u > (uint64_t) INT_MAX + 1) {
             err = std::string("dspine2: meta.dspine2.") + key + " holds a value that is not a layer";
             return false;
@@ -117,7 +122,7 @@ bool Dspine2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     }
     // gdn_layer_map / gdn_modes: layers 2..4 read the target's GDN state (2 readonly, 3 and 4 inblock_wy)
     std::vector<int> gdn_map;
-    if (!int_array(*cfg, "gdn_layer_map", (size_t) kLayers, -1, (int) g.n_layers - 1, gdn_map, err)) return false;
+    if (!int_array(*cfg, "gdn_layer_map", (size_t) kLayers, -1, (int) g.n_layers - 1, gdn_map, err, true)) return false;
     const Json* modes = cfg->get("gdn_modes");
     if (modes == nullptr || !modes->is_array() || modes->count != kLayers || modes->items.size() != kLayers) {
         err = "dspine2: meta.dspine2.config.gdn_modes is not an array of 5 layers";
