@@ -278,6 +278,37 @@ int Engine::init_verify() {
             }
         }
     }
+    if (ds_on) {   // the DSpine2 drafter's capture: 6 taps (5 aux + the final hidden) and per-row QSA selection/GDN rows
+        const int rows = ver.max_t();
+        ds_cap = {};
+        ds_cap.rows = rows;
+        if (cudaMalloc((void**) &ds_cap_sel_dev, (size_t) 5 * rows * 2048 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_cap_gdn_dev, (size_t) 2 * rows * 2048 * 2) != cudaSuccess ||
+            cudaMalloc((void**) &ds_tap_dev, (size_t) rows * 6 * 2048 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_bnd_dev, (size_t) 2 * 3 * 2048 * 2) != cudaSuccess ||
+            cudaMalloc((void**) &ds_aux_dev, (size_t) 6 * 2048 * 2) != cudaSuccess ||
+            cudaMalloc((void**) &ds_bnd_in_dev, (size_t) 2 * 3 * 2048 * 2) != cudaSuccess ||
+            cudaMalloc((void**) &ds_bndvalid_dev, 3) != cudaSuccess ||
+            cudaMalloc((void**) &ds_anc_tok_dev, 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_anc_pos_dev, 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_cnt_dev, 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_slot_dev, 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_out_dev, 7 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_zero_valid_dev, 1) != cudaSuccess) {
+            basalt::log::error("basalt serve", "dspine2: the capture buffers failed");
+            return 1;
+        }
+        cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
+        ds_cap.qsa_sel = ds_cap_sel_dev;
+        ds_cap.gdn_x = ds_cap_gdn_dev;
+        ds_committed = 0;
+        ds_last_pos = -2;
+        ds_keep_row = -1;
+        ds_filled = 0;
+        ver.set_dspine2_capture(&ds_cap);
+        ver.set_dflash2_taps(ds_tap_dev, 6 * 2048, {19, 23, 27, 31, 35, 39});
+        for (int st = 1; st < n_stages; ++st) stage_ver(st).set_dspine2_capture(&ds_cap);
+    }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
         sp.set_dmtp_taps(dmtp.taps(1), dmtp.tap_ld(), basalt::core::DmtpDrafter::kTapRows, dmtp.config().targets);

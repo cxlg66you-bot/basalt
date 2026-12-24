@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2_capture.hpp"
+#include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -16,6 +18,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     const int n = T;
     const GdnGate gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
     float* xm = v_.mixed_;
+    // the DSpine2 drafter's capture of the target GDN layers' input rows (layers 34 and 38)
+    if (v_.ds_cap_ != nullptr && v_.ds_cap_->gdn_x != nullptr && (l == 34 || l == 38)) {
+        const int slot = l == 34 ? 0 : 1;
+        kernels::d2_to_bf16(v_.mixed_, v_.ds_cap_->gdn_x + (size_t) slot * (size_t) v_.ds_cap_->rows * 2048,
+                            (int64_t) std::min(n, v_.ds_cap_->rows) * 2048, cs);
+    }
     // ======================= GDN =======================
     const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                     *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),

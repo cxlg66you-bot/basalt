@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/engine.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
+#include "basalt/models/qwen4exp/decode/dspine2_capture.hpp"
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
@@ -279,6 +280,21 @@ private:
     float* hb_host{};
     std::vector<float*> df_tap_hosts{};
     float* df_tap_dev[2]{};
+    // the DSpine2 drafter's capture and rolling boundary: buffers the verifier fills per window row
+    basalt::core::Dspine2Capture ds_cap{};
+    int32_t* ds_cap_sel_dev{};
+    uint16_t* ds_cap_gdn_dev{};
+    float* ds_tap_dev{};
+    uint16_t* ds_bnd_dev{};   ///< [2][3][2048] bf16: the last committed rows of GDN layers 34 and 38
+    int64_t ds_committed{};   ///< tokens committed so far (captured in ds_bnd_dev)
+    uint16_t* ds_aux_dev{};    ///< [6][2048] bf16: the last kept row's 5 aux taps and final hidden (from the taps)
+    uint16_t* ds_bnd_in_dev{}; ///< [2][3][2048] bf16: the boundary rows in chronological order
+    uint8_t* ds_bndvalid_dev{};
+    int32_t *ds_anc_tok_dev{}, *ds_anc_pos_dev{}, *ds_cnt_dev{}, *ds_slot_dev{}, *ds_out_dev{};
+    uint8_t* ds_zero_valid_dev{};
+    int64_t ds_last_pos = -2;
+    int ds_keep_row = -1;
+    int ds_filled = 0;
     std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
@@ -716,6 +732,8 @@ private:
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
+    basalt::model::Result solo_draft_dspine2(int32_t anchor, int64_t pos);
+    void ds_capture_commit(int keep);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};

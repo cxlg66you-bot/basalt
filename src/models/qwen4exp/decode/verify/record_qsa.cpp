@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2_capture.hpp"
 #include "basalt/core/diag.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
@@ -28,6 +29,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     using namespace basalt::kernels;
     using basalt::models::qwen4exp::Proj;
     const int n = T;
+    // the DSpine2 drafter's capture of each target layer's selection cells (one row per window row)
+    auto cap_sel = [&](cudaStream_t q) {
+        Dspine2Capture* cp = v_.ds_cap_;
+        if (cp == nullptr || cp->qsa_sel == nullptr) return;
+        int slot = -1;
+        const int kTargets[5] = {23, 27, 31, 35, 39};
+        for (int k = 0; k < 5; ++k)
+            if (l == kTargets[k]) slot = k;
+        if (slot < 0) return;
+        const int64_t cells = std::min<int64_t>(2048, v_.cap_);
+        for (int t = 0; t < n && t < cp->rows; ++t)
+            cudaMemcpyAsync(cp->qsa_sel + ((size_t) (slot * cp->rows + t)) * 2048, v_.sel_ + (size_t) t * v_.cap_,
+                            (size_t) cells * 4, cudaMemcpyDeviceToDevice, q);
+    };
     float* xm = v_.mixed_;
     // ======================= QSA =======================
     const int64_t qi = qsa_idx[(size_t) l];
@@ -133,6 +148,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+        cap_sel(v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
@@ -141,6 +157,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
                              s, v_.scores_, v_.qs_[2], -1, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+        cap_sel(v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
@@ -298,6 +315,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (!qsaf_wide) {   // else on the selection's branch
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        cap_sel(cs);
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -327,6 +345,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
+        cap_sel(cs);
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)

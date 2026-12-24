@@ -1,3 +1,6 @@
+#include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
@@ -260,6 +263,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    if (ds_on) ds_capture_commit(keep);
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
@@ -282,6 +286,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     solo_n_ = 0;
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
+    if (ds_on) return solo_draft_dspine2(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
@@ -391,6 +396,101 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         solo_drawn_anchor_ = anchor;
         solo_drawn_n_ = solo_n_;
     }
+    return {};
+}
+
+// the DSpine2 drafter's capture of a window's kept rows: layers 34/38 GDN inputs to the rolling boundary ring
+void Engine::ds_capture_commit(int keep) {
+    if (keep <= 0) return;
+    const cudaStream_t s = ver.stream();
+    const int rows = ds_cap.rows;
+    for (int t = 0; t < keep; ++t) {
+        const int64_t p = solo_pos_ + t;
+        const int ring = (int) (((p % 3) + 3) % 3);
+        for (int l = 0; l < 2; ++l)
+            cudaMemcpyAsync(ds_bnd_dev + ((size_t) l * 3 + ring) * 2048, ds_cap_gdn_dev + ((size_t) l * rows + t) * 2048,
+                            2048 * 2, cudaMemcpyDeviceToDevice, s);
+    }
+    ds_filled = std::min(3, ds_filled + keep);
+    ds_last_pos = solo_pos_ + keep - 1;
+    ds_keep_row = keep - 1;
+}
+
+// the DSpine2 drafter: one greedy block of 7 proposals from the anchor, reading the target's captured state
+Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
+    std::string e;
+    if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
+    if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
+    const cudaStream_t s = ver.stream();
+    const auto& st = solo_bound_ ? *solo_bound_ : ss;
+    const int H = 2048;
+    int32_t tok = anchor, apos = (int32_t) pos, cnt = (int32_t) std::min<int64_t>(pos, 2048), zero = 0;
+    uint8_t vp = 1;
+    cudaMemcpy(ds_anc_tok_dev, &tok, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ds_anc_pos_dev, &apos, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ds_cnt_dev, &cnt, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ds_slot_dev, &zero, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ds_zero_valid_dev, &vp, 1, cudaMemcpyHostToDevice);
+    basalt::kernels::d2_to_bf16(ds_tap_dev + (size_t) ds_keep_row * 6 * H, ds_aux_dev, 6 * H, s);
+    uint8_t bv[3];
+    for (int j = 0; j < 3; ++j) {
+        const int64_t p = pos - 3 + j;
+        const bool ok = p >= 0 && ds_filled >= 3 - j;
+        bv[j] = ok ? 1 : 0;
+        const int ring = (int) (((p % 3) + 3) % 3);
+        for (int l = 0; l < 2; ++l) {
+            uint16_t* dst = ds_bnd_in_dev + ((size_t) l * 3 + j) * H;
+            if (ok) cudaMemcpyAsync(dst, ds_bnd_dev + ((size_t) l * 3 + ring) * H, H * 2, cudaMemcpyDeviceToDevice, s);
+            else cudaMemsetAsync(dst, 0, H * 2, s);
+        }
+    }
+    cudaMemcpy(ds_bndvalid_dev, bv, 3, cudaMemcpyHostToDevice);
+    basalt::core::Dspine2Inputs in{};
+    in.slots = 1;
+    in.anc_tok = ds_anc_tok_dev;
+    in.anc_pos = ds_anc_pos_dev;
+    in.valid_prev = ds_zero_valid_dev;
+    in.h_prev = ds_aux_dev + (size_t) 5 * H;
+    in.aux_prev = ds_aux_dev;
+    static const int kQsaLayers[5] = {23, 27, 31, 35, 39};
+    for (int i = 0; i < 5; ++i) {
+        const int l = kQsaLayers[i];
+        int qi = 0;
+        for (int m = 0; m < l; ++m) qi += basalt::core::is_qsa_layer(g, m) ? 1 : 0;
+        const basalt::core::QsaState& qs = st.qsa_states[qi];
+        if (qs.k_pool == nullptr || qs.kv_int8 || qs.kv_q4 || qs.kv_k8v5 || qs.kv_hybrid || qs.kv_mode != 0 || qs.kv_rot)
+            return {Status::Error, "dspine2: the target's QSA cache is not the plain fp16 one (run with --kv fp16)"};
+        in.qsa_k[i] = qs.k_pool;
+        in.qsa_v[i] = qs.v_pool;
+        in.qsa_page[i] = qs.page_table;
+        in.qsa_sel[i] = ds_cap_sel_dev + ((size_t) i * ds_cap.rows + ds_keep_row) * 2048;
+    }
+    in.qsa_page_size = basalt::kernels::qsa_real_shapes().page_size;
+    in.qsa_cnt = ds_cnt_dev;
+    const int64_t gdn_floats = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                               (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    if (st.gdn_state == nullptr) return {Status::Error, "dspine2: the target has no GDN state"};
+    for (int i = 0; i < 3; ++i) {
+        const int l = i < 2 ? 34 : 38;
+        int gi = 0;
+        for (int m = 0; m < l; ++m) gi += basalt::core::is_qsa_layer(g, m) ? 0 : 1;
+        in.gdn_state[i] = st.gdn_state + (int64_t) (gi - st.gdn_ord0) * gdn_floats;
+        in.gdn_bnd[i] = ds_bnd_in_dev + (size_t) (i < 2 ? 0 : 1) * 3 * H;
+    }
+    in.gdn_state_slot_stride = 0;
+    in.gdn_state_head_stride = (int64_t) g.ssm_state_size * g.ssm_state_size;
+    in.gdn_slot = ds_slot_dev;
+    in.gdn_bnd_valid = ds_bndvalid_dev;
+    if (!dspine2.draft_greedy(in, ds_out_dev, s, e)) return {Status::Error, e};
+    if (cudaStreamSynchronize(s) != cudaSuccess) return {Status::Error, "dspine2: the draft stream failed"};
+    int32_t out7[7];
+    cudaMemcpy(out7, ds_out_dev, sizeof out7, cudaMemcpyDeviceToHost);
+    for (int j = 0; j < 7; ++j) {
+        solo_draft_[j] = out7[j];
+        solo_conf_[j] = 1.0f;
+    }
+    solo_n_ = 7;
     return {};
 }
 
