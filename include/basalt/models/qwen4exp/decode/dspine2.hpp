@@ -23,7 +23,9 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
-#include <cuda_runtime.h>
+// cudaStream_t without pulling the CUDA headers into the host-only config test (the same typedef cuda_runtime.h gives)
+struct CUstream_st;
+typedef struct CUstream_st* cudaStream_t;
 
 #include <cstdint>
 #include <string>
