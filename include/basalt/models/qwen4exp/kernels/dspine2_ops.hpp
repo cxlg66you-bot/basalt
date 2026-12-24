@@ -1,0 +1,128 @@
+// include/basalt/models/qwen4exp/kernels/dspine2_ops.hpp - the DSpine2 drafter's GPU steps between its projections
+// (decode/dspine2.cpp, decode/dspine2.hpp).  BF16 tensors are uint16_t pairs; row-major unless said otherwise.
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::kernels {
+
+// ---- conversions and element-wise rows ----
+void d2_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
+void d2_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
+void d2_i64_to_i32(const int64_t* x, int32_t* y, int64_t n, void* stream);
+void d2_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n, void* stream);
+void d2_add_to_f32(const uint16_t* a, const uint16_t* b, float* out, int64_t n, void* stream);
+void d2_scale_bf16(uint16_t* y, float scale, int64_t n, void* stream);
+void d2_scale_rows_bf16(uint16_t* y, const uint16_t* gate, int64_t rows, int D, void* stream);
+void d2_silu_bf16(const uint16_t* x, uint16_t* out, int64_t n, void* stream);
+void d2_swiglu_bf16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t n, void* stream);
+
+// ---- row RMSNorm (w bf16 [D], out bf16 [rows][D]) ----
+void d2_rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int64_t rows, int D, float eps, void* stream);
+// The five aux taps: out[m][t] = valid[m] ? rmsnorm(aux[m][t], w5[t]) : 0; w5 is [5][D] contiguous device.
+void d2_aux_norm5(const uint16_t* aux, const uint16_t* w5, const uint8_t* valid, uint16_t* out, int M, int D, float eps,
+                  void* stream);
+
+// ---- entry ----
+// mtp_cat/si_cat [M][2D] bf16, anc_rms [M] f32 from ea [M][D], h_fused [M][D], valid [M].
+void d2_entry_norm(const uint16_t* ea, const uint16_t* h_fused, const uint8_t* valid, const uint16_t* mtp_ew,
+                   const uint16_t* mtp_hw, const uint16_t* si_ew, const uint16_t* si_hw, uint16_t* mtp_cat,
+                   uint16_t* si_cat, float* anc_rms, int M, int D, float eps, void* stream);
+// h/hn [M][7][D] bf16 from the entry deltas: row 0 = anchor + mtp delta, rows 1..6 = slot_embed scaled by anc_rms (+ tail
+// delta when valid), plus ctx0 on a valid row; hn = rmsnorm(h, in_norm).
+void d2_slot_init(const uint16_t* ea, const uint16_t* mtp_delta, const uint16_t* tail_delta, const uint16_t* slot_embed,
+                  const float* anc_rms, const uint8_t* valid, const uint16_t* ctx0, const uint16_t* in_norm,
+                  uint16_t* h, uint16_t* hn, int M, int D, float eps, void* stream);
+
+// ---- two-tap grouped convolutions (kernel 2 x 2, group 16) ----
+// c [rows][512] is the projection of the normed input (attn_conv / mlp_conv kernel_projection): prep reads columns 0..255,
+// finish columns 256..511; base [4][D] is base_kernel [2][2][D].
+void d2_conv2_prep(const uint16_t* x, const uint16_t* c, const uint16_t* base, uint16_t* out, int M, int D,
+                   void* stream);
+// out = res + conv(sub, c) [+ extra[m]] (bf16 steps), norm_out = rmsnorm(out, norm_w) when do_norm.
+void d2_conv2_finish(const uint16_t* sub, const uint16_t* c, const uint16_t* base, const uint16_t* res,
+                     const uint16_t* extra, const uint16_t* norm_w, uint16_t* out, uint16_t* norm_out, int M, int D,
+                     float eps, int has_extra, int do_norm, void* stream);
+
+// ---- QSA reader ----
+// q_raw [rows][8192] (16 heads of q[256] + gate[256]), k_raw/v_raw [rows][512] (2 heads of 256), pos [M] int32; outputs
+// q_grp [M][2][56][256], k_blk/v_blk [M][2][7][256] (rotary 64 dims, NEOX pairs (r, r+32), partial RoPE theta 1e7).
+void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v_raw, const int32_t* pos,
+                 const uint16_t* q_norm, const uint16_t* k_norm, const uint16_t* q_scale, uint16_t* q_grp,
+                 uint16_t* k_blk, uint16_t* v_blk, int M, int B, float eps, void* stream);
+// Prefix + block + sink attention for one layer: q_grp/k_blk/v_blk as above; the target's paged fp16 QSA cache: k_pool and
+// v_pool as [page][2][page_size][256] half, page_table maps a logical page to its physical page; sel [M][k_sel] int32 are
+// logical cells, cnt [M] how many are valid; q_raw's gate half; sink [16] f32; alibi-free.
+// Outputs ao_heads [rows][4096] bf16 (16 x 256) and stats [rows][32] f32 (16 sinks + 16 tanh(0.1 lse_kv)).
+void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
+                 const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
+                 const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats, int M,
+                 int B, int k_sel, void* stream);
+
+// ---- CLSM GDN reader ----
+// One call per drafter layer with a GDN map.  q_d [rows][2048] (16 heads of 128); z_src [rows][4096] (32 heads of 128);
+// for WY: k_src [rows][2048], v_src [rows][4096], ab_src [rows][64] (a then b per head, bf16), conv_kv [6144][4], dt_bias
+// [32], a_log [32]; bnd_q [M][3][2048] and (WY) bnd_k [M][3][2048], bnd_v [M][3][4096]; bnd_valid [M][3] u8; conv_q
+// [2048][4]; norm_w [128]; state [slots][32][128][128] f32 with slot [M] int32 and valid_prev [M] u8; out [rows][4096].
+void d2_gdn_reader(const uint16_t* q_d, const uint16_t* z_src, const uint16_t* k_src, const uint16_t* v_src,
+                   const uint16_t* ab_src, const uint16_t* conv_q, const uint16_t* conv_kv, const float* dt_bias,
+                   const float* a_log, const uint16_t* bnd_q, const uint16_t* bnd_k, const uint16_t* bnd_v,
+                   const uint8_t* bnd_valid, const uint16_t* norm_w, const float* state, int64_t state_stride_slot,
+                   int64_t state_stride_head, const int32_t* slot, const uint8_t* valid_prev, uint16_t* out, int M,
+                   int B, int wy, float eps, void* stream);
+// ao += bf16(go * (base_scale + 0.5 * tanh(dyn_g)))  (all [rows][D] bf16; base_scale [D] f32)
+void d2_clsm_gate_add(uint16_t* ao, const uint16_t* go, const uint16_t* dyn_g, const float* base_scale, int64_t rows,
+                      int D, void* stream);
+
+// ---- QSP bridge ----
+// agg [M][7][512] f32 from the 8-head 512-dim ALiBi attention over the 7 rows; alibi [8][7][7] f32.
+void d2_qsp_attn(const uint16_t* hn_all, const uint16_t* en_all, const float* alibi, float* agg, int M, void* stream);
+// u [M][7][512] f32 in/out (rec gate from u_prev when has_uprev); u_mod [M][7][512] bf16; steer_in [M][7][1024] bf16.
+void d2_qsp_gate(const uint16_t* hn_all, const uint16_t* en_all, const float* agg, const float* gate_bias,
+                 const float* rec_bias, float* u, uint16_t* u_mod, uint16_t* steer_in, int M, int has_uprev,
+                 void* stream);
+// h_out = bf16(h + rms(h) * w_scale * wproj) [+ ctx_next when valid]; hn_out = rmsnorm(h_out, norm_w).
+void d2_qsp_writeback(const uint16_t* h, const uint16_t* wproj, const uint16_t* ctx_next, const uint8_t* valid,
+                      const uint16_t* norm_w, uint16_t* h_out, uint16_t* hn_out, int M, int D, float w_scale, float eps,
+                      void* stream);
+
+// ---- QSP softmax and readout ----
+// logits_core [rows][8192], logits_dyn [rows][K_DYN]; p_core/p_dyn bf16; beta a host scalar; a masked entry has been
+// passed as -1e9 in logits_dyn.
+void d2_qsp_softmax(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int64_t rows, int k_dyn,
+                    float beta, void* stream);
+// out[m][d] = bf16( f32(init[m][d]) + sum_k p_dyn[m][k] * e_rows[m][k][d] )  (e_rows f32)
+void d2_weighted_acc(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int64_t rows, int k_dyn, int D,
+                     void* stream);
+// out[r][k] = logits[r][ids[r][k]] (ids clamped to [0, V)); ids_stride per row, out row stride k_out.
+void d2_gather_logits(const float* logits, const int32_t* ids, float* out, int64_t rows, int K, int V, int64_t ids_ld,
+                      int64_t out_ld, void* stream);
+
+// ---- pass-1 top-k over the full vocabulary ----
+// ids [rows][K] int32: the K largest logits of each row (unordered among ties).
+void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K, void* stream);
+// The argmax token among the row's K candidate ids (cand [rows][K] int32): out[r] = cand[r][argmax_k logits[r][cand]].
+void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64_t rows, int K, int V, int64_t ids_ld,
+                    void* stream);
+
+// ---- tail corrector ----
+void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, const float* u, const uint16_t* en_w,
+                      const uint16_t* lm_w, const uint16_t* in_w, const uint16_t* sp_w, uint16_t* cat, float* ew_max,
+                      uint16_t* innov_cat, int M, int D, float eps, void* stream);
+void d2_tail_finish(const uint16_t* hs, const uint16_t* in_delta, const uint16_t* h_norm_w, uint16_t* m_out,
+                    uint16_t* hn, uint16_t* cat, int M, int D, float eps, void* stream);
+// m_out (a) += b; norm_out = rmsnorm(m_out, nw)  (a and sum_out may be the same buffer)
+void d2_add_and_rmsnorm(uint16_t* a, const uint16_t* b, const uint16_t* nw, uint16_t* norm_out, int M, int D, float eps,
+                        void* stream);
+// qkv [M][3D] bf16 (q,k,v of 16 heads x 128); k_buf/v_buf [M][16][7][128] f32 scratch; alibi [16][7][7]; out [M][D] bf16.
+void d2_pfx7_attn(const uint16_t* qkv, float* k_buf, float* v_buf, const float* alibi, uint16_t* out, int M, int step,
+                  void* stream);
+
+// ---- head row dequantization (the pack's int8 head as bit planes) ----
+// out[d] = int8 code of row r of the i8p planes times the row scale, as float.
+void d2_i8p_row(const void* planes, int64_t n_out, int row, float* out, void* stream);
+
+// ---- ALiBi tables (host computes, small device uploads handled by the caller) ----
+void d2_alibi_table(float* out, int n_heads, int rows);
+
+}  // namespace basalt::kernels

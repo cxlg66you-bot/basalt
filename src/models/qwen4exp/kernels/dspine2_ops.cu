@@ -1,0 +1,903 @@
+// src/models/qwen4exp/kernels/dspine2_ops.cu - see include/basalt/models/qwen4exp/kernels/dspine2_ops.hpp.
+#include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
+
+#include "basalt/kernels/i8p.cuh"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+
+namespace basalt::kernels {
+namespace {
+
+constexpr int kThreads = 256;
+
+__device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+__device__ __forceinline__ uint16_t f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float sigf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+// Block sum over blockDim.x threads (<= 256); `red` has >= 8 floats; returns the sum to every thread.
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = (blockDim.x + 31) >> 5;
+    v = warp_sum(v);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < nw; ++i) t += red[i];
+        red[0] = t;
+    }
+    __syncthreads();
+    const float t = red[0];
+    __syncthreads();
+    return t;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float block_max(float v, float* red) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = (blockDim.x + 31) >> 5;
+    v = warp_max(v);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    if (tid == 0) {
+        float t = -1.0e30f;
+        for (int i = 0; i < nw; ++i) t = fmaxf(t, red[i]);
+        red[0] = t;
+    }
+    __syncthreads();
+    const float t = red[0];
+    __syncthreads();
+    return t;
+}
+
+__global__ void to_f32_k(const uint16_t* x, float* y, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = bf2f(x[i]);
+}
+__global__ void to_bf16_k(const float* x, uint16_t* y, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = f2bf(x[i]);
+}
+__global__ void i64_to_i32_k(const int64_t* x, int32_t* y, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = (int32_t) x[i];
+}
+__global__ void add_bf16_k(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = f2bf(bf2f(a[i]) + bf2f(b[i]));
+}
+__global__ void add_to_f32_k(const uint16_t* a, const uint16_t* b, float* out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = bf2f(f2bf(bf2f(a[i]) + bf2f(b[i])));
+}
+__global__ void scale_bf16_k(uint16_t* y, float s, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = f2bf(bf2f(y[i]) * s);
+}
+__global__ void scale_rows_k(uint16_t* y, const uint16_t* gate, int64_t rows, int D) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= rows * D) return;
+    y[i] = f2bf(bf2f(y[i]) * bf2f(gate[i % (int64_t) D]));
+}
+__global__ void silu_k(const uint16_t* x, uint16_t* out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = bf2f(x[i]);
+        out[i] = f2bf(v * sigf(v));
+    }
+}
+__global__ void swiglu_k(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float gv = bf2f(g[i]);
+        out[i] = f2bf(gv * sigf(gv) * bf2f(u[i]));
+    }
+}
+
+// RMSNorm of one row per block, D <= 16 * blockDim.x. w is bf16.
+template <int MODE>
+__global__ void rmsnorm_k(const uint16_t* x, const uint16_t* w, uint16_t* out, int64_t rows, int D, float eps) {
+    __shared__ float red[8];
+    const int64_t row = MODE == 0 ? (int64_t) blockIdx.x : (int64_t) (blockIdx.x / 5) * 5 + (blockIdx.x % 5);
+    const uint16_t* xr = x + row * D;
+    uint16_t* yr = out + row * D;
+    float v[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        v[n] = bf2f(xr[d]);
+        ss += v[n] * v[n];
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) yr[d] = f2bf(v[n] * inv * bf2f(w[d]));
+}
+__global__ void aux_norm5_k(const uint16_t* aux, const uint16_t* w5, const uint8_t* valid, uint16_t* out, int D, float eps) {
+    __shared__ float red[8];
+    const int row = blockIdx.x;   // m * 5 + t
+    const int t = row % 5;
+    const uint16_t* xr = aux + (int64_t) row * D;
+    uint16_t* yr = out + (int64_t) row * D;
+    if (!valid[row / 5]) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) yr[d] = 0;
+        return;
+    }
+    const uint16_t* wr = w5 + (int64_t) t * D;
+    float v[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        v[n] = bf2f(xr[d]);
+        ss += v[n] * v[n];
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) yr[d] = f2bf(v[n] * inv * bf2f(wr[d]));
+}
+
+__global__ void entry_norm_k(const uint16_t* ea, const uint16_t* h_fused, const uint8_t* valid, const uint16_t* mtp_ew,
+                             const uint16_t* mtp_hw, const uint16_t* si_ew, const uint16_t* si_hw, uint16_t* mtp_cat,
+                             uint16_t* si_cat, float* anc_rms, int D, float eps) {
+    __shared__ float red[8];
+    const int m = blockIdx.x;
+    const uint16_t* er = ea + (int64_t) m * D;
+    float esq = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = bf2f(er[d]);
+        esq += v * v;
+    }
+    esq = block_sum(esq, red) / (float) D;
+    if (threadIdx.x == 0) anc_rms[m] = sqrtf(fmaxf(esq, 1.0e-6f));
+    const float einv = rsqrtf(esq + eps);
+    uint16_t* mo = mtp_cat + (int64_t) m * 2 * D;
+    uint16_t* so = si_cat + (int64_t) m * 2 * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float e = bf2f(er[d]) * einv;
+        mo[d] = f2bf(e * bf2f(mtp_ew[d]));
+        so[d] = f2bf(e * bf2f(si_ew[d]));
+    }
+    const bool vp = valid[m] != 0;
+    float hsq = 0.0f;
+    if (vp) {
+        const uint16_t* hr = h_fused + (int64_t) m * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = bf2f(hr[d]);
+            hsq += v * v;
+        }
+    }
+    hsq = block_sum(hsq, red) / (float) D;
+    if (!vp) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            mo[D + d] = 0;
+            so[D + d] = 0;
+        }
+        return;
+    }
+    const float hinv = rsqrtf(hsq + eps);
+    const uint16_t* hr = h_fused + (int64_t) m * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float h = bf2f(hr[d]) * hinv;
+        mo[D + d] = f2bf(h * bf2f(mtp_hw[d]));
+        so[D + d] = f2bf(h * bf2f(si_hw[d]));
+    }
+}
+
+__global__ void slot_init_k(const uint16_t* ea, const uint16_t* mtp_delta, const uint16_t* tail_delta,
+                            const uint16_t* slot_embed, const float* anc_rms, const uint8_t* valid, const uint16_t* ctx0,
+                            const uint16_t* in_norm, uint16_t* h, uint16_t* hn, int D, float eps) {
+    __shared__ float red[8];
+    const int row = blockIdx.x;   // m * 7 + s
+    const int m = row / 7, s = row % 7;
+    const bool vp = valid[m] != 0;
+    float v[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        uint16_t hv;
+        if (s == 0) {
+            const uint16_t e = ea[(int64_t) m * D + d];
+            hv = vp ? f2bf(bf2f(e) + bf2f(mtp_delta[(int64_t) m * D + d])) : e;
+        } else {            const float se = bf2f(slot_embed[(int64_t) (s - 1) * D + d]);
+            const float arms = anc_rms[m];
+            if (vp) {
+                const float td = bf2f(tail_delta[((int64_t) m * 6 + (s - 1)) * D + d]);
+                hv = f2bf(arms * (se + td));
+            } else {
+                hv = f2bf(arms * se);
+            }
+        }
+        if (vp) hv = f2bf(bf2f(hv) + bf2f(ctx0[(int64_t) m * D + d]));
+        h[(int64_t) row * D + d] = hv;
+        v[n] = bf2f(hv);
+        ss += v[n] * v[n];
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n)
+        hn[(int64_t) row * D + d] = f2bf(v[n] * inv * bf2f(in_norm[d]));
+}
+
+// ---- conv2 ----
+__global__ void conv2_prep_k(const uint16_t* x, const uint16_t* c, const uint16_t* base, uint16_t* out, int D) {
+    const int row = blockIdx.x;   // m * B + s (B = 7)
+    const int s = row % 7;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const int g = d >> 4;
+        float acc = (bf2f(base[d]) + bf2f(c[(int64_t) row * 512 + g])) * bf2f(x[(int64_t) row * D + d]);
+        if (s > 0) {
+            acc += (bf2f(base[D + d]) + bf2f(c[(int64_t) row * 512 + 128 + g])) * bf2f(x[(int64_t) (row - 1) * D + d]);
+        }
+        out[(int64_t) row * D + d] = f2bf(acc);
+    }
+}
+__global__ void conv2_finish_k(const uint16_t* sub, const uint16_t* c, const uint16_t* base, const uint16_t* res,
+                               const uint16_t* extra, const uint16_t* norm_w, uint16_t* out, uint16_t* norm_out, int D,
+                               float eps, int has_extra, int do_norm) {
+    __shared__ float red[8];
+    const int row = blockIdx.x;
+    const int m = row / 7, s = row % 7;
+    uint16_t hv[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const int g = d >> 4;
+        float acc = (bf2f(base[2 * D + d]) + bf2f(c[(int64_t) row * 512 + 256 + g])) * bf2f(sub[(int64_t) row * D + d]);
+        if (s > 0) {
+            acc += (bf2f(base[3 * D + d]) + bf2f(c[(int64_t) row * 512 + 384 + g])) *
+                   bf2f(sub[(int64_t) (row - 1) * D + d]);
+        }
+        uint16_t hsum = f2bf(bf2f(res[(int64_t) row * D + d]) + bf2f(f2bf(acc)));
+        if (has_extra) hsum = f2bf(bf2f(hsum) + bf2f(extra[(int64_t) m * D + d]));
+        out[(int64_t) row * D + d] = hsum;
+        hv[n] = hsum;
+        const float hf = bf2f(hsum);
+        ss += hf * hf;
+        ++n;
+    }
+    if (!do_norm) return;
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n)
+        norm_out[(int64_t) row * D + d] = f2bf(bf2f(hv[n]) * inv * bf2f(norm_w[d]));
+}
+
+// ---- QSA prep ----
+__global__ void qsa_prep_k(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v_raw, const int32_t* pos,
+                           const uint16_t* q_norm, const uint16_t* k_norm, const uint16_t* q_scale, uint16_t* q_grp,
+                           uint16_t* k_blk, uint16_t* v_blk, int B, float eps) {
+    __shared__ float red[8];
+    const int row = blockIdx.x, m = row / B, s = row % B, hid = blockIdx.y;   // hid 0..15 q, 16..17 kv
+    const int d = threadIdx.x;   // 0..255
+    const float p = (float) (pos[m] + s);
+    const float inv_freq_scale = 23.253496664211536f;   // log2(1e7)
+    if (hid < 16) {
+        const int h = hid, kvh = h >> 3, gsub = h & 7;
+        const uint16_t* qb = q_raw + (int64_t) row * 8192 + (int64_t) h * 512;
+        const float qf = bf2f(qb[d]);
+        const float sq = block_sum(qf * qf, red);
+        const float inv = rsqrtf(sq / 256.0f + eps);
+        const uint16_t qn = f2bf(qf * inv * (1.0f + bf2f(q_norm[d])));
+        const uint16_t qs = f2bf(1.0f + bf2f(q_scale[(int64_t) h * 256 + d]));
+        uint16_t o;
+        if (d < 64) {
+            const int r = d < 32 ? d : d - 32;
+            const float ang = p * exp2f(-(float) r / 32.0f * inv_freq_scale);
+            const float cs = cosf(ang), sn = sinf(ang);
+            const int dd = d < 32 ? d : d - 32;
+            const float x1 = bf2f(f2bf(bf2f(qb[dd]) * inv * (1.0f + bf2f(q_norm[dd]))));
+            const float x2 = bf2f(f2bf(bf2f(qb[dd + 32]) * inv * (1.0f + bf2f(q_norm[dd + 32]))));
+            const float rot = d < 32 ? x1 * cs - x2 * sn : x2 * cs + x1 * sn;
+            o = f2bf(bf2f(f2bf(rot)) * bf2f(qs));
+        } else {
+            o = f2bf(bf2f(qn) * bf2f(qs));
+        }
+        q_grp[(((int64_t) (m * 2 + kvh) * 56) + s * 8 + gsub) * 256 + d] = o;
+    } else {
+        const int kvh = hid - 16;
+        const uint16_t* kb = k_raw + (int64_t) row * 512 + (int64_t) kvh * 256;
+        const float kf = bf2f(kb[d]);
+        const float sq = block_sum(kf * kf, red);
+        const float inv = rsqrtf(sq / 256.0f + eps);
+        const uint16_t kn = f2bf(kf * inv * (1.0f + bf2f(k_norm[d])));
+        uint16_t o;
+        if (d < 64) {
+            const int r = d < 32 ? d : d - 32;
+            const float ang = p * exp2f(-(float) r / 32.0f * inv_freq_scale);
+            const float cs = cosf(ang), sn = sinf(ang);
+            const int dd = d < 32 ? d : d - 32;
+            const float x1 = bf2f(f2bf(bf2f(kb[dd]) * inv * (1.0f + bf2f(k_norm[dd]))));
+            const float x2 = bf2f(f2bf(bf2f(kb[dd + 32]) * inv * (1.0f + bf2f(k_norm[dd + 32]))));
+            o = f2bf(d < 32 ? x1 * cs - x2 * sn : x2 * cs + x1 * sn);
+        } else {
+            o = kn;
+        }
+        const int64_t grp = (int64_t) (m * 2 + kvh) * B + s;
+        k_blk[grp * 256 + d] = o;
+        v_blk[grp * 256 + d] = v_raw[(int64_t) row * 512 + (int64_t) kvh * 256 + d];
+    }
+}
+
+// Prefix + block + sink attention: one block per (row, query head), thread d owns dimension d (256 threads).
+__global__ void qsa_attn_k(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
+                           const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
+                           const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats,
+                           int B, int K_SEL) {
+    __shared__ float red[8];
+    const int row = blockIdx.x, h = blockIdx.y;
+    const int m = row / B, s = row % B;
+    const int kvh = h >> 3, gsub = h & 7;
+    const int d = threadIdx.x;   // 0..255
+    const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + gsub) * 256;
+    const float qv = bf2f(qrow[d]);
+    int n = cnt ? cnt[m] : K_SEL;
+    if (n > K_SEL) n = K_SEL;
+    const int32_t* selm = sel + (int64_t) m * K_SEL;
+    float mpre = -1.0e30f, lpre = 0.0f, opre = 0.0f;
+    for (int k = 0; k < n; ++k) {
+        const int cell = selm[k];
+        if (cell < 0) continue;
+        const int page = cell / page_size, poff = cell - page * page_size;
+        const int phys = page_table ? page_table[page] : page;
+        const int64_t off = (((int64_t) (phys * 2 + kvh) * page_size) + poff) * 256 + d;
+        const float kv = __half2float(*(const __half*) (k_pool + off));
+        const float dot = block_sum(qv * kv * 0.0625f, red);
+        const float mn = fmaxf(mpre, dot);
+        const float a = expf(mpre - mn), p = expf(dot - mn);
+        const float vv = __half2float(*(const __half*) (v_pool + off));
+        opre = opre * a + p * vv;
+        lpre = lpre * a + p;
+        mpre = mn;
+    }
+    float lse_pre = lpre > 0.0f ? mpre + logf(lpre) : -1.0e30f;
+    if (lpre > 0.0f) opre /= lpre;
+    float mblk = -1.0e30f, lblk = 0.0f, oblk = 0.0f;
+    for (int j = 0; j <= s; ++j) {
+        const int64_t g2 = (int64_t) (m * 2 + kvh) * B + j;
+        const float dot = block_sum(qv * bf2f(k_blk[g2 * 256 + d]) * 0.0625f, red);
+        const float mn = fmaxf(mblk, dot);
+        const float a = expf(mblk - mn), p = expf(dot - mn);
+        oblk = oblk * a + p * bf2f(v_blk[g2 * 256 + d]);
+        lblk = lblk * a + p;
+        mblk = mn;
+    }
+    const float lse_blk = mblk + logf(lblk);
+    oblk /= lblk;
+    float lse_kv;
+    if (lse_pre > -1.0e20f) {
+        const float mx = fmaxf(lse_pre, lse_blk);
+        lse_kv = mx + logf(expf(lse_pre - mx) + expf(lse_blk - mx));
+    } else {
+        lse_kv = lse_blk;
+    }
+    const float sk = sink[h];
+    const float p_sink = sigf(sk - lse_kv);
+    const float ma = fmaxf(lse_kv, sk);
+    const float lse_all = ma + logf(expf(lse_kv - ma) + expf(sk - ma));
+    const float w_pre = lse_pre > -1.0e20f ? expf(lse_pre - lse_all) : 0.0f;
+    const float w_blk = expf(lse_blk - lse_all);
+    const float gate = bf2f(q_raw[(int64_t) row * 8192 + (int64_t) h * 512 + 256 + d]);
+    ao_heads[(int64_t) row * 4096 + (int64_t) h * 256 + d] = f2bf((w_pre * opre + w_blk * oblk) * sigf(gate));
+    if (d == 0) {
+        stats[(int64_t) row * 32 + h] = p_sink;
+        stats[(int64_t) row * 32 + 16 + h] = 2.0f * sigf(0.2f * lse_kv) - 1.0f;
+    }
+}
+
+// ---- QSP bridge ----
+__global__ void qsp_attn_k(const uint16_t* hn_all, const uint16_t* en_all, const float* alibi, float* agg) {
+    __shared__ float red[8];
+    const int m = blockIdx.x, h = blockIdx.y;   // 8 heads of 64 dims
+    const int d = threadIdx.x;                   // 0..63
+    for (int i = 0; i < 7; ++i) {
+        const float qv = bf2f(hn_all[(int64_t) (m * 7 + i) * 1536 + h * 64 + d]);
+        float mval = -1.0e30f, l = 0.0f, acc = 0.0f;
+        for (int j = 0; j <= i; ++j) {
+            const float kv = bf2f(en_all[(int64_t) (m * 7 + j) * 2560 + h * 64 + d]);
+            const float vj = bf2f(en_all[(int64_t) (m * 7 + j) * 2560 + 512 + h * 64 + d]);
+            const float dot = block_sum(qv * kv, red);
+            const float sc = dot * 0.125f + alibi[(h * 7 + i) * 7 + j];
+            const float mn = fmaxf(mval, sc);
+            const float a = expf(mval - mn), p = expf(sc - mn);
+            l = l * a + p;
+            acc = acc * a + p * vj;
+            mval = mn;
+        }
+        agg[(int64_t) (m * 7 + i) * 512 + h * 64 + d] = acc / l;
+    }
+}
+__global__ void qsp_gate_k(const uint16_t* hn_all, const uint16_t* en_all, const float* agg, const float* gate_bias,
+                           const float* rec_bias, float* u, uint16_t* u_mod, uint16_t* steer_in, int has_uprev) {
+    const int row = blockIdx.x, m = row / 7;
+    const int d = threadIdx.x;   // 0..511
+    const uint16_t* hnr = hn_all + (int64_t) row * 1536;
+    const uint16_t* enr = en_all + (int64_t) row * 2560;
+    const float gqi = bf2f(hnr[512 + d]), cxi = bf2f(hnr[1024 + d]);
+    const float gei = bf2f(enr[1536 + d]), adji = bf2f(enr[1024 + d]);
+    const float gate = sigf(gqi + gei + gate_bias[d]);
+    const float msg = gate * (agg[(int64_t) row * 512 + d] + adji);
+    const float prev = has_uprev ? u[(int64_t) row * 512 + d] : 0.0f;
+    const float ui = (has_uprev ? sigf(rec_bias[d]) * prev : 0.0f) + msg;
+    u[(int64_t) row * 512 + d] = ui;
+    const float cm = 2.0f * sigf(2.0f * cxi) - 1.0f;
+    u_mod[(int64_t) row * 512 + d] = f2bf(ui * (1.0f + cm));
+    steer_in[(int64_t) row * 1024 + d] = enr[2048 + d];
+    steer_in[(int64_t) row * 1024 + 512 + d] = f2bf(ui);
+}
+__global__ void qsp_writeback_k(const uint16_t* h, const uint16_t* wproj, const uint16_t* ctx_next,
+                                 const uint8_t* valid, const uint16_t* norm_w, uint16_t* h_out, uint16_t* hn_out, int D,
+                                 float w_scale, float eps) {
+    __shared__ float red[8];
+    const int row = blockIdx.x, m = row / 7;
+    float hf[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        hf[n] = bf2f(h[(int64_t) row * D + d]);
+        ss += hf[n] * hf[n];
+        ++n;
+    }
+    const float rms = sqrtf(fmaxf(block_sum(ss, red) / (float) D, 1.0e-30f));
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) {
+        uint16_t hw = f2bf(hf[n] + rms * w_scale * bf2f(wproj[(int64_t) row * D + d]));
+        if (valid[m]) hw = f2bf(bf2f(hw) + bf2f(ctx_next[(int64_t) m * D + d]));
+        h_out[(int64_t) row * D + d] = hw;
+    }
+    __syncthreads();
+    float ss2 = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = bf2f(h_out[(int64_t) row * D + d]);
+        ss2 += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss2, red) / (float) D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        hn_out[(int64_t) row * D + d] = f2bf(bf2f(h_out[(int64_t) row * D + d]) * inv * bf2f(norm_w[d]));
+}
+
+__global__ void qsp_softmax_k(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int k_dyn,
+                              float beta) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const float* cr = core + (int64_t) r * 8192;
+    const float* dr = dyn + (int64_t) r * k_dyn;
+    float mx = -1.0e30f;
+    for (int i = threadIdx.x; i < 8192; i += blockDim.x) mx = fmaxf(mx, cr[i] * beta);
+    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) mx = fmaxf(mx, dr[i] * beta);
+    mx = block_max(mx, red);
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < 8192; i += blockDim.x) s += expf(cr[i] * beta - mx);
+    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) s += expf(dr[i] * beta - mx);
+    const float inv = 1.0f / block_sum(s, red);
+    for (int i = threadIdx.x; i < 8192; i += blockDim.x)
+        p_core[(int64_t) r * 8192 + i] = f2bf(expf(cr[i] * beta - mx) * inv);
+    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x)
+        p_dyn[(int64_t) r * k_dyn + i] = f2bf(expf(dr[i] * beta - mx) * inv);
+}
+__global__ void weighted_acc_k(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int k_dyn, int D) {
+    const int r = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float acc = bf2f(out[(int64_t) r * D + d]);
+    for (int k = 0; k < k_dyn; ++k) {
+        const float p = bf2f(p_dyn[(int64_t) r * k_dyn + k]);
+        if (p != 0.0f) acc += p * e_rows[((int64_t) r * k_dyn + k) * D + d];
+    }
+    out[(int64_t) r * D + d] = f2bf(acc);
+}
+__global__ void gather_logits_k(const float* logits, const int32_t* ids, float* out, int K, int V, int64_t ids_ld,
+                                int64_t out_ld) {
+    const int64_t r = blockIdx.x;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        int id = ids[r * ids_ld + k];
+        if (id < 0) id = 0;
+        if (id >= V) id = V - 1;
+        out[r * out_ld + k] = logits[r * (int64_t) V + id];
+    }
+}
+__global__ void clsm_gate_add_k(uint16_t* ao, const uint16_t* go, const uint16_t* dyn_g, const float* base, int D) {
+    const int64_t r = blockIdx.x;
+    const int d = blockIdx.y * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const int64_t i = r * D + d;
+    const float th = tanhf(bf2f(dyn_g[i]));
+    const uint16_t gated = f2bf(bf2f(go[i]) * (base[d] + 0.5f * th));
+    ao[i] = f2bf(bf2f(ao[i]) + bf2f(gated));
+}
+
+// ---- tail ----
+__global__ void cat_norm_prep_k(const uint16_t* e, const float* w, const uint16_t* eh, const float* u,
+                                const uint16_t* en_w, const uint16_t* lm_w, const uint16_t* in_w, const uint16_t* sp_w,
+                                uint16_t* cat, float* ew_max, uint16_t* innov_cat, int D, float eps) {
+    __shared__ float red[8];
+    const int m = blockIdx.x;
+    float ev[16], wv[16];
+    float esq = 0.0f, wsq = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        ev[n] = bf2f(e[(int64_t) m * D + d]);
+        wv[n] = w[(int64_t) m * D + d];
+        esq += ev[n] * ev[n];
+        wsq += wv[n] * wv[n];
+        ++n;
+    }
+    esq = block_sum(esq, red) / (float) D;
+    wsq = block_sum(wsq, red) / (float) D;
+    const float einv = rsqrtf(esq + eps), winv = rsqrtf(wsq + eps);
+    float emax = 0.0f;
+    uint16_t* cr = cat + (int64_t) m * 3 * D;
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) {
+        const uint16_t en = f2bf(ev[n] * einv * bf2f(en_w[d]));
+        const uint16_t wn = f2bf(wv[n] * winv * bf2f(lm_w[d]));
+        cr[D + d] = en;
+        cr[2 * D + d] = wn;
+        emax = fmaxf(emax, fmaxf(fabsf(bf2f(en)), fabsf(bf2f(wn))));
+    }
+    if (threadIdx.x == 0) ew_max[m] = emax;
+    // innovation: diff = bf16(e - eh), u_bf = bf16(u), each RMS-normalized
+    float dsq = 0.0f;
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        ev[n] = bf2f(f2bf(bf2f(e[(int64_t) m * D + d]) - bf2f(eh[(int64_t) m * D + d])));
+        dsq += ev[n] * ev[n];
+        ++n;
+    }
+    dsq = block_sum(dsq, red) / (float) D;
+    const float dinv = rsqrtf(dsq + eps);
+    float usq = 0.0f;
+    for (int ds = threadIdx.x; ds < 512; ds += blockDim.x) {
+        const float ub = bf2f(f2bf(u[(int64_t) m * 512 + ds]));
+        usq += ub * ub;
+    }
+    usq = block_sum(usq, red) / 512.0f;
+    const float uinv = rsqrtf(usq + eps);
+    uint16_t* ir = innov_cat + (int64_t) m * (D + 512);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n)
+        ir[d] = f2bf(ev[n] * dinv * bf2f(in_w[d]));
+    for (int ds = threadIdx.x; ds < 512; ds += blockDim.x) {
+        const float ub = bf2f(f2bf(u[(int64_t) m * 512 + ds]));
+        ir[D + ds] = f2bf(ub * uinv * bf2f(sp_w[ds]));
+    }
+}
+__global__ void tail_finish_k(const uint16_t* hs, const uint16_t* in_delta, const uint16_t* h_norm_w, uint16_t* m_out,
+                              uint16_t* hn, uint16_t* cat, int D, float eps) {
+    __shared__ float red[8];
+    const int m = blockIdx.x;
+    uint16_t mb[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        mb[n] = f2bf(bf2f(hs[(int64_t) m * D + d]) + bf2f(in_delta[(int64_t) m * D + d]));
+        m_out[(int64_t) m * D + d] = mb[n];
+        const float v = bf2f(mb[n]);
+        ss += v * v;
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    uint16_t* cr = cat + (int64_t) m * 3 * D;
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) {
+        const uint16_t hn_v = f2bf(bf2f(mb[n]) * inv * bf2f(h_norm_w[d]));
+        hn[(int64_t) m * D + d] = hn_v;
+        cr[d] = hn_v;
+    }
+}
+__global__ void add_and_rmsnorm_k(const uint16_t* a, const uint16_t* b, const uint16_t* nw, uint16_t* sum_out,
+                                  uint16_t* norm_out, int D, float eps) {
+    __shared__ float red[8];
+    const int m = blockIdx.x;
+    uint16_t sv[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        sv[n] = f2bf(bf2f(a[(int64_t) m * D + d]) + bf2f(b[(int64_t) m * D + d]));
+        if (sum_out) sum_out[(int64_t) m * D + d] = sv[n];
+        else ((uint16_t*) a)[(int64_t) m * D + d] = sv[n];
+        const float v = bf2f(sv[n]);
+        ss += v * v;
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) D + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n)
+        norm_out[(int64_t) m * D + d] = f2bf(bf2f(sv[n]) * inv * bf2f(nw[d]));
+}
+__global__ void pfx7_attn_k(const uint16_t* qkv, float* k_buf, float* v_buf, const float* alibi, uint16_t* out,
+                            int step, int D) {
+    __shared__ float red[8];
+    const int m = blockIdx.x, h = blockIdx.y;
+    const int d = threadIdx.x;   // 0..127
+    const uint16_t* row = qkv + (int64_t) m * 3 * D;
+    const float q = bf2f(row[(int64_t) h * 128 + d]);
+    const float k = bf2f(row[D + (int64_t) h * 128 + d]);
+    const float v = bf2f(row[2 * D + (int64_t) h * 128 + d]);
+    const int64_t base = ((int64_t) m * 16 + h) * 7;
+    k_buf[(base + step) * 128 + d] = k;
+    v_buf[(base + step) * 128 + d] = v;
+    if (step == 0) {
+        out[(int64_t) m * D + (int64_t) h * 128 + d] = f2bf(v);
+        return;
+    }
+    float mval = -1.0e30f, l = 0.0f, acc = 0.0f;
+    for (int j = 0; j <= step; ++j) {
+        const float dot = block_sum(q * k_buf[(base + j) * 128 + d], red);
+        const float sc = dot * 0.08838834764831845f + alibi[(h * 7 + step) * 7 + j];
+        const float mn = fmaxf(mval, sc);
+        const float a = expf(mval - mn), p = expf(sc - mn);
+        l = l * a + p;
+        acc = acc * a + p * v_buf[(base + j) * 128 + d];
+        mval = mn;
+    }
+    out[(int64_t) m * D + (int64_t) h * 128 + d] = f2bf(acc / l);
+}
+
+// The int8 head's row `row` dequantized: code * row scale.
+__global__ void i8p_row_k(const uint8_t* planes, int64_t n_out, int row, float* out) {
+    const int b = blockIdx.x;   // 0..63, 32 values each
+    const int t = threadIdx.x;  // 0..31
+    if (t != 0) return;
+    const uint8_t* rp = planes + (size_t) row * i8p::kRowBytes;
+    i8p::Block blk;
+    blk.nib = *reinterpret_cast<const uint4*>(rp + i8p::nib_at(b));
+    blk.top = *reinterpret_cast<const uint2*>(rp + i8p::top_at(b));
+    blk.low = *reinterpret_cast<const uint2*>(rp + i8p::low_at(b));
+    uint32_t q[8];
+    i8p::codes(blk, q);
+    const float* scales = reinterpret_cast<const float*>(planes + (size_t) n_out * i8p::kIn);
+    const float s = scales[row];
+    for (int i = 0; i < 32; ++i) {
+        const int8_t c = (int8_t) ((q[i >> 2] >> ((i & 3) * 8)) & 0xff);
+        out[b * 32 + i] = (float) c * s;
+    }
+}
+
+__device__ __forceinline__ uint32_t order_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void topk_vocab_k(const float* logits, int32_t* ids, int V, int K) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned prefix, remain;
+    const int r = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
+    const float* row = logits + (int64_t) r * V;
+    int32_t* out = ids + (int64_t) r * K;
+    unsigned pre = 0, kth = (unsigned) K;
+    for (int pass = 3; pass >= 0; --pass) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < V; i += nth) {
+            const uint32_t k = order_key(row[i]);
+            if (pass < 3) {
+                const uint32_t mask = 0xffffffffu << ((pass + 1) * 8);
+                if ((k & mask) != pre) continue;
+            }
+            atomicAdd(&hist[(k >> (pass * 8)) & 0xffu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned cum = 0;
+            int b = 255;
+            for (; b >= 0; --b) {
+                if (cum + hist[b] >= kth) break;
+                cum += hist[b];
+            }
+            prefix = (pre & ~(0xffu << (pass * 8))) | ((unsigned) b << (pass * 8));
+            remain = kth - cum;
+        }
+        __syncthreads();
+        pre = prefix;
+        kth = remain;
+    }
+    __shared__ unsigned cnt;
+    if (tid == 0) cnt = 0;
+    __syncthreads();
+    for (int i = tid; i < V; i += nth) {
+        const uint32_t k = order_key(row[i]);
+        if (k > pre) {
+            const unsigned pos = atomicAdd(&cnt, 1u);
+            if (pos < (unsigned) K) out[pos] = i;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < V; i += nth) {
+        const uint32_t k = order_key(row[i]);
+        if (k == pre) {
+            const unsigned pos = atomicAdd(&cnt, 1u);
+            if (pos < (unsigned) K) out[pos] = i;
+        }
+    }
+}
+__global__ void cand_argmax_k(const float* logits, const int32_t* ids, int32_t* out, int K, int V, int64_t ids_ld) {
+    __shared__ float bv[256];
+    __shared__ int32_t bi[256];
+    const int r = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
+    const float* lr = logits + (int64_t) r * V;
+    const int32_t* cr = ids + (int64_t) r * ids_ld;
+    float best = -1.0e30f;
+    int32_t bt = 0;
+    for (int k = tid; k < K; k += nth) {
+        int id = cr[k];
+        if (id < 0) id = 0;
+        if (id >= V) id = V - 1;
+        const float v = lr[id];
+        if (v > best) {
+            best = v;
+            bt = id;
+        }
+    }
+    bv[tid] = best;
+    bi[tid] = bt;
+    __syncthreads();
+    if (tid == 0) {
+        float b = -1.0e30f;
+        int32_t t2 = 0;
+        for (int i = 0; i < nth; ++i)
+            if (bv[i] > b) {
+                b = bv[i];
+                t2 = bi[i];
+            }
+        out[r] = t2;
+    }
+}
+
+int blocks_for(int64_t n, int t) { return (int) ((n + t - 1) / t); }
+
+}  // namespace
+
+void d2_to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
+    to_f32_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);
+}
+void d2_to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
+    to_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);
+}
+void d2_i64_to_i32(const int64_t* x, int32_t* y, int64_t n, void* stream) {
+    i64_to_i32_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, y, n);
+}
+void d2_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n, void* stream) {
+    add_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(a, b, out, n);
+}
+void d2_add_to_f32(const uint16_t* a, const uint16_t* b, float* out, int64_t n, void* stream) {
+    add_to_f32_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(a, b, out, n);
+}
+void d2_scale_bf16(uint16_t* y, float scale, int64_t n, void* stream) {
+    scale_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(y, scale, n);
+}
+void d2_scale_rows_bf16(uint16_t* y, const uint16_t* gate, int64_t rows, int D, void* stream) {
+    scale_rows_k<<<blocks_for(rows * D, kThreads), kThreads, 0, (cudaStream_t) stream>>>(y, gate, rows, D);
+}
+void d2_silu_bf16(const uint16_t* x, uint16_t* out, int64_t n, void* stream) {
+    silu_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(x, out, n);
+}
+void d2_swiglu_bf16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t n, void* stream) {
+    swiglu_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(g, u, out, n);
+}
+void d2_rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int64_t rows, int D, float eps, void* stream) {
+    rmsnorm_k<0><<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, out, rows, D, eps);
+}
+void d2_aux_norm5(const uint16_t* aux, const uint16_t* w5, const uint8_t* valid, uint16_t* out, int M, int D, float eps,
+                  void* stream) {
+    aux_norm5_k<<<(unsigned) (M * 5), kThreads, 0, (cudaStream_t) stream>>>(aux, w5, valid, out, D, eps);
+}
+void d2_entry_norm(const uint16_t* ea, const uint16_t* h_fused, const uint8_t* valid, const uint16_t* mtp_ew,
+                   const uint16_t* mtp_hw, const uint16_t* si_ew, const uint16_t* si_hw, uint16_t* mtp_cat,
+                   uint16_t* si_cat, float* anc_rms, int M, int D, float eps, void* stream) {
+    entry_norm_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(ea, h_fused, valid, mtp_ew, mtp_hw, si_ew, si_hw,
+                                                                      mtp_cat, si_cat, anc_rms, D, eps);
+}
+void d2_slot_init(const uint16_t* ea, const uint16_t* mtp_delta, const uint16_t* tail_delta, const uint16_t* slot_embed,
+                  const float* anc_rms, const uint8_t* valid, const uint16_t* ctx0, const uint16_t* in_norm,
+                  uint16_t* h, uint16_t* hn, int M, int D, float eps, void* stream) {
+    slot_init_k<<<(unsigned) (M * 7), kThreads, 0, (cudaStream_t) stream>>>(ea, mtp_delta, tail_delta, slot_embed, anc_rms,
+                                                                          valid, ctx0, in_norm, h, hn, D, eps);
+}
+void d2_conv2_prep(const uint16_t* x, const uint16_t* c, const uint16_t* base, uint16_t* out, int M, int D, void* stream) {
+    conv2_prep_k<<<(unsigned) (M * 7), kThreads, 0, (cudaStream_t) stream>>>(x, c, base, out, D);
+}
+void d2_conv2_finish(const uint16_t* sub, const uint16_t* c, const uint16_t* base, const uint16_t* res,
+                     const uint16_t* extra, const uint16_t* norm_w, uint16_t* out, uint16_t* norm_out, int M, int D,
+                     float eps, int has_extra, int do_norm, void* stream) {
+    conv2_finish_k<<<(unsigned) (M * 7), kThreads, 0, (cudaStream_t) stream>>>(sub, c, base, res, extra, norm_w, out,
+                                                                             norm_out, D, eps, has_extra, do_norm);
+}
+void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v_raw, const int32_t* pos,
+                 const uint16_t* q_norm, const uint16_t* k_norm, const uint16_t* q_scale, uint16_t* q_grp,
+                 uint16_t* k_blk, uint16_t* v_blk, int M, int B, float eps, void* stream) {
+    qsa_prep_k<<<dim3((unsigned) (M * B), 18), 256, 0, (cudaStream_t) stream>>>(q_raw, k_raw, v_raw, pos, q_norm, k_norm,
+                                                                               q_scale, q_grp, k_blk, v_blk, B, eps);
+}
+void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
+                 const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, int page_size,
+                 const int32_t* sel, const int32_t* cnt, const float* sink, uint16_t* ao_heads, float* stats, int M,
+                 int B, int k_sel, void* stream) {
+    qsa_attn_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(
+        q_grp, k_blk, v_blk, q_raw, k_pool, v_pool, page_table, page_size, sel, cnt, sink, ao_heads, stats, B, k_sel);
+}
+void d2_clsm_gate_add(uint16_t* ao, const uint16_t* go, const uint16_t* dyn_g, const float* base_scale, int64_t rows,
+                      int D, void* stream) {
+    clsm_gate_add_k<<<dim3((unsigned) rows, (unsigned) ((D + kThreads - 1) / kThreads)), kThreads, 0,
+                      (cudaStream_t) stream>>>(ao, go, dyn_g, base_scale, D);
+}
+void d2_qsp_attn(const uint16_t* hn_all, const uint16_t* en_all, const float* alibi, float* agg, int M, void* stream) {
+    qsp_attn_k<<<dim3((unsigned) M, 8), 64, 0, (cudaStream_t) stream>>>(hn_all, en_all, alibi, agg);
+}
+void d2_qsp_gate(const uint16_t* hn_all, const uint16_t* en_all, const float* agg, const float* gate_bias,
+                 const float* rec_bias, float* u, uint16_t* u_mod, uint16_t* steer_in, int M, int has_uprev,
+                 void* stream) {
+    qsp_gate_k<<<(unsigned) (M * 7), 512, 0, (cudaStream_t) stream>>>(hn_all, en_all, agg, gate_bias, rec_bias, u, u_mod,
+                                                                     steer_in, has_uprev);
+}
+void d2_qsp_writeback(const uint16_t* h, const uint16_t* wproj, const uint16_t* ctx_next, const uint8_t* valid,
+                      const uint16_t* norm_w, uint16_t* h_out, uint16_t* hn_out, int M, int D, float w_scale, float eps,
+                      void* stream) {
+    qsp_writeback_k<<<(unsigned) (M * 7), kThreads, 0, (cudaStream_t) stream>>>(h, wproj, ctx_next, valid, norm_w, h_out,
+                                                                               hn_out, D, w_scale, eps);
+}
+void d2_qsp_softmax(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int64_t rows, int k_dyn,
+                    float beta, void* stream) {
+    qsp_softmax_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(core, dyn, p_core, p_dyn, k_dyn, beta);
+}
+void d2_weighted_acc(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int64_t rows, int k_dyn, int D,
+                     void* stream) {
+    dim3 g((unsigned) rows, (unsigned) ((D + kThreads - 1) / kThreads));
+    weighted_acc_k<<<g, kThreads, 0, (cudaStream_t) stream>>>(p_dyn, e_rows, out, k_dyn, D);
+}
+void d2_gather_logits(const float* logits, const int32_t* ids, float* out, int64_t rows, int K, int V, int64_t ids_ld,
+                      int64_t out_ld, void* stream) {
+    gather_logits_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, out, K, V, ids_ld, out_ld);
+}
+void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, const float* u, const uint16_t* en_w,
+                      const uint16_t* lm_w, const uint16_t* in_w, const uint16_t* sp_w, uint16_t* cat, float* ew_max,
+                      uint16_t* innov_cat, int M, int D, float eps, void* stream) {
+    cat_norm_prep_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(e, w, eh, u, en_w, lm_w, in_w, sp_w, cat, ew_max,
+                                                                         innov_cat, D, eps);
+}
+void d2_tail_finish(const uint16_t* hs, const uint16_t* in_delta, const uint16_t* h_norm_w, uint16_t* m_out,
+                    uint16_t* hn, uint16_t* cat, int M, int D, float eps, void* stream) {
+    tail_finish_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(hs, in_delta, h_norm_w, m_out, hn, cat, D, eps);
+}
+void d2_add_and_rmsnorm(uint16_t* a, const uint16_t* b, const uint16_t* nw, uint16_t* norm_out, int M, int D, float eps,
+                        void* stream) {
+    add_and_rmsnorm_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(a, b, nw, nullptr, norm_out, D, eps);
+}
+void d2_pfx7_attn(const uint16_t* qkv, float* k_buf, float* v_buf, const float* alibi, uint16_t* out, int M, int step,
+                  void* stream) {
+    pfx7_attn_k<<<dim3((unsigned) M, 16), 128, 0, (cudaStream_t) stream>>>(qkv, k_buf, v_buf, alibi, out, step, 2048);
+}
+void d2_i8p_row(const void* planes, int64_t n_out, int row, float* out, void* stream) {
+    i8p_row_k<<<64, 32, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, n_out, row, out);
+}
+void d2_topk_vocab(const float* logits, int32_t* ids, int64_t rows, int V, int K, void* stream) {
+    topk_vocab_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, V, K);
+}
+void d2_cand_argmax(const float* logits, const int32_t* ids, int32_t* out, int64_t rows, int K, int V, int64_t ids_ld,
+                    void* stream) {
+    cand_argmax_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(logits, ids, out, K, V, ids_ld);
+}
+void d2_alibi_table(float* out, int n_heads, int rows) {
+    std::vector<float> v((size_t) n_heads * rows * rows);
+    for (int h = 0; h < n_heads; ++h) {
+        const float slope = -0.25f * powf(2.0f, (float) h / (float) std::max(1, n_heads - 1));
+        for (int i = 0; i < rows; ++i)
+            for (int j = 0; j < rows; ++j) v[(size_t) (h * rows + i) * rows + j] = slope * (float) std::max(0, i - j);
+    }
+    cudaMemcpy(out, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice);
+}
+
+// defined in dspine2_ops_gdn.cu
+}  // namespace basalt::kernels
