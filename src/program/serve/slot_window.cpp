@@ -147,8 +147,6 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         const Clock::time_point draft0 = Clock::now();
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
-        basalt::log::info("basalt dspine2", "dbg draft_begin: want=%d ok=%d status=%d %s",
-                          w.want, (int) r.ok(), (int) r.status, r.message.c_str());
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
@@ -321,14 +319,6 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
-    {
-        static int dbg_n = 0;
-        if (dbg_n < 16) {
-            ++dbg_n;
-            basalt::log::info("basalt dspine2", "dbg window %d: T=%d max_window=%d fin=%s want=%d",
-                              dbg_n, T, s.max_window(), fin ? fin : "-", w.want);
-        }
-    }
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
     // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
