@@ -61,6 +61,8 @@ struct Dspine2Drafter::Impl {
     cudaEvent_t prof_ev[23] = {};
     int prof_n = 0;
     bool prof_pending = false;
+    cudaGraphExec_t graph = nullptr;   ///< the whole draft step captured once (slots=1, i8p head); null until captured
+    bool graphs = true;                ///< turned off for good if a capture or launch fails
 };
 
 namespace {
@@ -77,6 +79,7 @@ uint16_t host_bf(float f) {
 Dspine2Drafter::~Dspine2Drafter() {
     if (impl_ != nullptr) {
         if (impl_->blas != nullptr) cublasDestroy(impl_->blas);
+        if (impl_->graph != nullptr) cudaGraphExecDestroy(impl_->graph);
         for (cudaEvent_t ev : impl_->prof_ev)
             if (ev != nullptr) cudaEventDestroy(ev);
         for (void* p : impl_->allocs) cudaFree(p);
@@ -351,6 +354,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     auto mark = [&](int k) {
         if (prof) cudaEventRecord(im.prof_ev[k], s);
     };
+    auto body = [&]() -> bool {
     mark(0);
     bool ok = true;
     for (int i = 0; i < in.slots && ok; ++i) {
@@ -579,8 +583,42 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         mark(22);
         im.prof_pending = true;
     }
-    if (!ok) err = "dspine2: a draft GEMM failed on the device";
     return ok;
+    };
+
+    // The whole step has a fixed shape for a lone slot with an i8p head (no host syncs in the tail), so capture it
+    // once and replay; a capture or launch that fails turns graphs off for good and the step runs kernel by kernel.
+    const bool can_graph = im.graphs && im.head->i8p() != nullptr && in.slots == 1;
+    if (can_graph) {
+        if (im.graph == nullptr) {
+            cudaGraph_t g = nullptr;
+            bool cok = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+            if (cok) {
+                (void) body();
+                cok = cudaStreamEndCapture(s, &g) == cudaSuccess &&
+                      cudaGraphInstantiateWithFlags(&im.graph, g, 0) == cudaSuccess;
+            }
+            if (g != nullptr) cudaGraphDestroy(g);
+            if (!cok) {
+                (void) cudaGetLastError();
+                if (im.graph != nullptr) {
+                    cudaGraphExecDestroy(im.graph);
+                    im.graph = nullptr;
+                }
+                im.graphs = false;
+                basalt::log::warn("basalt dspine2",
+                                  "the draft step's graph failed to capture; it launches its kernels one by one");
+            }
+        }
+        if (im.graph != nullptr && cudaGraphLaunch(im.graph, s) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        im.graphs = false;
+    }
+    if (!body()) {
+        err = "dspine2: a draft GEMM failed on the device";
+        return false;
+    }
+    return true;
 }
 
 void Dspine2Drafter::log_prof(double commit_ms, double sync_ms) {
