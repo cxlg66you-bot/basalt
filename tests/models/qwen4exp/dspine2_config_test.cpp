@@ -31,6 +31,32 @@ static const char* kBase = R"({"dspine2": {
   "tensors": {}
 }})";
 
+// The converter's own record (tools/convert/dspine2_attach.py's DSPINE2_CONFIG and dspine2_record): the full config
+// dictionary with its extra keys and the no-GDN slots as JSON null. The engine must read it back unchanged.
+static const char* kConverter = R"({"dspine2": {
+  "section": "dspine2", "format": "safetensors", "bytes": 1217486672,
+  "layers": 5, "block": 8, "proposals": 7, "mask_token_id": 248077,
+  "target_layers": [19, 23, 27, 31, 35], "qsa_target_layers": [23, 27, 31, 35, 39],
+  "hidden": 2048, "vocab": 248320, "heads": 16, "kv_heads": 2, "head_dim": 256, "rotary": 64, "ff": 6144,
+  "rope_theta": 1e7, "eps": 1e-6, "conv_kernel": 2, "conv_group": 16,
+  "config": {
+    "version": 2, "block_size": 8, "num_proposals": 7, "target_layer_ids": [19, 23, 27, 31, 35],
+    "qsa_target_layers": [23, 27, 31, 35, 39], "qsa_head_dim": 256, "qsa_rotary_dim": 64,
+    "qsa_num_heads": 16, "qsa_num_kv_heads": 2, "qsa_use_qo_adapter": true, "lexval_layers": [],
+    "use_sublayer_conv": true, "conv_kernel_size": 2, "conv_group_size": 16,
+    "aux_fusion_rank": 512, "ctx_slot_rank": 512, "enable_clsm_gdn": true,
+    "gdn_layer_map": [null, null, 34, 34, 38], "gdn_modes": ["none", "none", "readonly", "inblock_wy", "inblock_wy"],
+    "gdn_use_conv_silu": true,
+    "clsm_use_sink_gate": true, "clsm_gate_base_init": 0.15, "enable_qsp_bridge": true, "qsp_core_k": 8192,
+    "qsp_num_clusters": 1024, "qsp_cluster_cap": 256, "qsp_top_clusters": 2,
+    "qsp_translator_rank": 384, "qsp_spine_dim": 512, "qsp_num_heads": 8,
+    "qsp_enable_dynamic_clusters": true, "qsp_enable_query_steer": true, "qsp_enable_tail_innovation": true,
+    "tail_mode": "causal_dual", "tail_intermediate_size": 2048, "tail_num_heads": 16,
+    "k_sel": 2048, "w_loc": 512, "pass1_topk_cand": 1024, "use_fp8_weights": true
+  },
+  "tensors": {}
+}})";
+
 static std::string replace_once(std::string s, const std::string& from, const std::string& to) {
     const size_t at = s.find(from);
     if (at != std::string::npos) s.replace(at, from.size(), to);
@@ -65,6 +91,13 @@ int main() {
           "the target layers and the QSA target layers are read");
     check(c.gdn_layers == std::vector<int>({-1, -1, 34, 34, 38}), "the CLSM GDN layer map is read");
     check(accepts(replace_once(kBase, "[-1, -1, 34, 34, 38]", "[null, null, 34, 34, 38]")), "null GDN map entries are -1");
+    {
+        Dspine2Config cc;
+        check(accepts(kConverter, &cc), "the converter's own record parses");
+        check(cc.gdn_layers == std::vector<int>({-1, -1, 34, 34, 38}) && cc.qsp_core_k == 8192 && cc.qsp_spine == 512 &&
+                  cc.k_sel == 2048 && cc.pass1_topk == 1024 && cc.block == 8 && cc.proposals == 7,
+              "the converter's record reads back to the same widths");
+    }
     check(c.qsp_core_k == 8192 && c.qsp_clusters == 1024 && c.qsp_cap == 256 && c.qsp_top == 2 &&
               c.qsp_translator == 384 && c.qsp_spine == 512 && c.qsp_heads == 8 && c.tail_inter == 2048 &&
               c.tail_heads == 16 && c.k_sel == 2048 && c.w_loc == 512 && c.pass1_topk == 1024,
