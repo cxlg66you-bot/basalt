@@ -1135,7 +1135,34 @@ __global__ void qsa_curate_k(const int32_t* raw5, int64_t layer_stride, int pos,
 void d2_qsa_curate(const int32_t* raw5, int64_t layer_stride, int pos, int w_loc, int k_sel, int32_t* out5, void* stream) {
     qsa_curate_k<<<5, 1, 0, (cudaStream_t) stream>>>(raw5, layer_stride, pos, w_loc, k_sel, out5);
 }
-constexpr int kQsaSplits = 32;
+// ponytail: 46 splits * 2 KV heads = 92 blocks fills all 46 SMs of RTX 5070 Ti (2 blocks/SM, 0 wave tail) and fits
+// im.logits7 (5.06 MiB <= 6.63 MiB); query sm_count capped at 60 if porting to wider GPUs.
+constexpr int kQsaSplits = 46;
+
+// Orthonormal 256-point FWHT inside one warp (lane holds indices lane + i * 32): zero shared memory, zero barriers.
+__device__ __forceinline__ void warp_fwht256(float (&v)[8], int lane) {
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], len);
+            v[i] = (lane & len) ? (o - v[i]) : (v[i] + o);
+        }
+    }
+#pragma unroll
+    for (int step = 1; step < 8; step <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((i & step) == 0) {
+                const float a = v[i], b = v[i | step];
+                v[i] = a + b;
+                v[i | step] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+}
 
 // Split-K prefix scan sharing every KV cell load across all 8 GQA query heads and all B<=7 rows of a KV head
 // (56x fewer KV cache reads than qsa_attn_k); warps 0..3 load K and 4..7 load V for 4 cells per batch.
@@ -1145,21 +1172,22 @@ __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const
     __shared__ float sh_k[4][256];
     __shared__ float sh_v[4][256];
     __shared__ uint16_t sh_q[8][7][256];
-    __shared__ float sh_rot[256];
     __shared__ int sh_valid[4];
     const int mk = blockIdx.x, sp = blockIdx.y;
     const int m = mk >> 1, kvh = mk & 1;
     const int d = threadIdx.x, lane = d & 31, warp = d >> 5;
-    for (int w = 0; w < 8; ++w) {
-        for (int s = 0; s < B; ++s) {
-            const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + w) * 256;
-            if (kv.rot == 1) {
-                sh_rot[d] = bf2f(qrow[d]);
-                fwht256(sh_rot, d);
-                sh_q[w][s][d] = f2bf(sh_rot[d]);
-            } else {
-                sh_q[w][s][d] = qrow[d];
-            }
+    for (int s = 0; s < B; ++s) {
+        const uint16_t* qrow = q_grp + (((int64_t) (m * 2 + kvh) * 56) + s * 8 + warp) * 256;
+        if (kv.rot == 1) {
+            float qv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qv[i] = bf2f(qrow[lane + i * 32]);
+            warp_fwht256(qv, lane);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sh_q[warp][s][lane + i * 32] = f2bf(qv[i]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sh_q[warp][s][lane + i * 32] = qrow[lane + i * 32];
         }
     }
     __syncthreads();
@@ -1191,8 +1219,20 @@ __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const
             const int phys = kv.page_table ? kv.page_table[page] : page;
             const int64_t rw = (int64_t) (phys * 2 + kvh) * kv.page_size + poff;
             float* dst = is_v ? sh_v[cw] : sh_k[cw];
+            if (kv.mode == 2 && kv.fp4) {
+                const uint8_t* rowp = (is_v ? kv.v_q4 : kv.k_q4) + rw * 144;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) dst[lane + i * 32] = kv_elem(kv, rw, lane + i * 32, is_v);
+                for (int i = 0; i < 8; ++i) {
+                    const uint8_t* blk = rowp + i * 18;
+                    const uint16_t dw = *reinterpret_cast<const uint16_t*>(blk);
+                    const float sc = e4m3v(lane < 16 ? (dw & 0xff) : ((dw >> 8) & 0xff));
+                    const uint8_t byte = blk[2 + (lane & 15)];
+                    dst[lane + i * 32] = e2m1v(lane < 16 ? (byte & 15) : (byte >> 4)) * sc;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst[lane + i * 32] = kv_elem(kv, rw, lane + i * 32, is_v);
+            }
         }
         __syncthreads();
         for (int c = 0; c < 4; ++c) {
@@ -1209,7 +1249,7 @@ __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const
                 for (int i = 0; i < 8; ++i) psum += bf2f(sh_q[warp][s][lane + i * 32]) * kv_r[i];
                 const float dot = warp_sum_all(psum) * 0.0625f;
                 const float mn = fmaxf(mw[s], dot);
-                const float a = expf(mw[s] - mn), p = expf(dot - mn);
+                const float a = __expf(mw[s] - mn), p = __expf(dot - mn);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) ow[s][i] = ow[s][i] * a + p * vv_r[i];
                 lw[s] = lw[s] * a + p;

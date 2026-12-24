@@ -591,6 +591,35 @@ void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    if (ncols >= 4 && ncols <= 8 && n_in % 512 == 0) {
+        // Same dp4a chain as launch_q8p_chain but no 46 KB smem / 2-warp cap: streams 16 B/lane across 4 warps/block.
+        I8Mats m{};
+        int end = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int k = i < n ? i : n - 1;
+            validate_pointer(mats[k].w);
+            validate_pointer(mats[k].y);
+            if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+            if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+            if (i < n) end += (mats[k].n_out + 3) / 4;
+            m.w[i] = static_cast<const int8_t*>(mats[k].w);
+            m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(mats[k].n_out) * n_in);
+            m.y[i] = mats[k].y;
+            m.n_out[i] = mats[k].n_out;
+            m.end[i] = end;
+        }
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        switch (ncols) {
+        case 4: launch_pdl(native_i8row_gemv_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+        case 5: launch_pdl(native_i8row_gemv_kernel<5>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+        case 6: launch_pdl(native_i8row_gemv_kernel<6>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+        case 7: launch_pdl(native_i8row_gemv_kernel<7>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+        default: launch_pdl(native_i8row_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+        }
+        launch_check();
+        return;
+    }
     Q8Planes w[3] = {};
     int row0[3] = {}, n_out[3] = {};
     const Q81Block* xs[3] = {};
