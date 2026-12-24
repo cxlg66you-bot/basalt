@@ -189,6 +189,13 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # what the DSpine2 loader accepts from meta.dspine2: the architecture's widths, the target layer maps and the CLSM
+  # GDN layer map (host only)
+  add_executable(qwen4exp_dspine2_config_test tests/models/qwen4exp/dspine2_config_test.cpp
+                 src/models/qwen4exp/decode/dspine2_config.cpp)
+  target_include_directories(qwen4exp_dspine2_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dspine2_config_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_dspine2_config_test COMMAND qwen4exp_dspine2_config_test)
   add_executable(qwen4exp_dflash2_proposal_test tests/models/qwen4exp/dflash2_proposal_test.cpp)
   target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
   target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)

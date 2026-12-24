@@ -737,6 +737,16 @@ int sessions(Context& context) {
         }
     }
     const bool df_on = dflash2.on();
+    // the DSpine2 block drafter (the pack's dspine2 section): one block drafter of its own, loaded whole
+    basalt::core::Dspine2Drafter dspine2;
+    if (!o.dspine2.empty() && o.spec >= 2) {
+        if (!dspine2.load(srcs.dspine2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                          basalt::models::qwen4exp::window_rows(o), err)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
+    const bool ds_on = dspine2.on();
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
     const bool dm_on = !o.dmtp.empty() && o.spec >= 2;
@@ -894,6 +904,8 @@ int sessions(Context& context) {
     context.mtp_head = &mtp_head;
     context.dflash2 = &dflash2;
     context.df_on = &df_on;
+    context.dspine2 = &dspine2;
+    context.ds_on = &ds_on;
     context.dmtp = &dmtp;
     context.dm_on = &dm_on;
     context.d_logits = &d_logits;

@@ -347,6 +347,9 @@ struct PlanPack {
     bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
     core::Dflash2Config dc;
     uint64_t dflash2_book = 0, dflash2_all = 0;
+    bool dspine2 = false;   // the DSpine2 block drafter runs (--drafter dspine2)
+    core::Dspine2Config dsc;
+    uint64_t dspine2_all = 0;
     core::ModelGeometry draft;   // the MTP drafter's, where the block drafter does not run
     bool has_mtp = false;
     uint64_t mtp_layer = 0;
@@ -440,12 +443,20 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
         k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
     }
-    k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
+    k.dspine2 = !k.srcs.dspine2.empty() && o.drafter == "dspine2" && (!o.spec_given || o.spec >= 2);
+    if (k.dspine2) {
+        if (!core::Dspine2Config::from_meta(meta, g, k.srcs.dspine2.bytes, k.dsc, err)) return refuse(err);
+        k.dspine2_all = core::Dspine2Drafter::plan_bytes(k.dsc, g, sessions, window_rows(o), k.srcs.dspine2.bytes, head);
+    }
+    k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2 &&
+                !k.dspine2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
     const bool mtp_on = k.has_mtp && o.plan_spec >= 2;
     if (mtp_on && !split && !core::MtpDrafter::plan_bytes(core::MtpFiles::from(k.srcs), k.draft, k.mtp_layer, err)) return refuse(err);
     if (o.serve && k.dflash2)
         k.draft_bind = core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
+    else if (o.serve && k.dspine2)
+        k.draft_bind = core::Dspine2Drafter::bind_bytes(k.dsc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
 }
@@ -560,6 +571,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(srcs.dflash2.bytes - 2 * k.dflash2_book);
         c.workspace += k.dflash2_all - srcs.dflash2.bytes;
         p.host.pinned += 2 * k.dflash2_book;
+    }
+    // the DSpine2 block drafter when --drafter dspine2: its section is the weights, the rest the block's scratch
+    if (k.dspine2) {
+        c.weights += core::cuda_malloc_bytes(k.srcs.dspine2.bytes);
+        c.workspace += k.dspine2_all - k.srcs.dspine2.bytes;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor

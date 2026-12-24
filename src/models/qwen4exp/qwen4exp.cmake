@@ -135,6 +135,8 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
+  src/models/qwen4exp/decode/dspine2_config.cpp
+  src/models/qwen4exp/decode/dspine2_load.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp
   src/models/qwen4exp/decode/mtp/context.cpp

@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -82,13 +83,25 @@ int weights(Context& context) {
                                                          std::min(o.max_context, (int64_t) 262144),
                                                          basalt::core::dmtp_weights_of(o.dmtp_weights));
     }
+    // the DSpine2 block drafter's bytes: its section's weights and the block's scratch
+    uint64_t ds_bytes = 0;
+    if (planned && !o.dspine2.empty() && o.spec >= 2) {
+        basalt::core::Dspine2Config dc;
+        if (!basalt::core::Dspine2Config::from_meta(context.model_file->meta(), g, srcs.dspine2.bytes, dc, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        ds_bytes = basalt::core::Dspine2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+                                                            basalt::models::qwen4exp::window_rows(o), srcs.dspine2.bytes,
+                                                            head_bytes);
+    }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         context.cuda0_post_sessions_bytes =
-            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
+            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes + ds_bytes;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
-                            dm_bytes +
+                            dm_bytes + ds_bytes +
                             (tp_on ? dense_i8.bytes_tp2(g) : dense_i8.bytes(0, i8_hi, true)) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {

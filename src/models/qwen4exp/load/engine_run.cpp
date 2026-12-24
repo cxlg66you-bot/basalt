@@ -93,6 +93,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)
         const bool has_dmtp = !srcs.dmtp.empty();
+        // the DSpine2 block drafter: a block drafter of its own (the pack's dspine2 section), asked for by name for now;
+        // it reads the target's QSA KV and GDN state on the card that runs the whole stack
+        const bool has_dspine2 = !srcs.dspine2.empty();
         // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
         // drafters' taps are read there in both; a layer split puts the stack on several cards
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
@@ -111,11 +114,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dmtp runs without a layer split");
             if (o.gpus.mode == basalt::program::GpuMode::Tensor) return fatal_start_error("--drafter dmtp runs without gpu-mode tensor");
         }
+        const bool dspine2_on = has_dspine2 && o.drafter == "dspine2";
+        if (o.drafter == "dspine2") {
+            if (!has_dspine2) return fatal_start_error(o.model + " has no dspine2 section");
+            if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dspine2 runs without a layer split");
+            if (o.gpus.mode == basalt::program::GpuMode::Tensor) return fatal_start_error("--drafter dspine2 runs without gpu-mode tensor");
+        }
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (dmtp_on) {
             o.dmtp = o.model;
             o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
         }
+        else if (dspine2_on) o.dspine2 = o.model;
         else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one

@@ -9,6 +9,7 @@
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -90,6 +91,8 @@ struct Context {
     const bool* mtp_on = nullptr;
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* df_on = nullptr;
+    basalt::core::Dspine2Drafter* dspine2 = nullptr;
+    const bool* ds_on = nullptr;
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
     basalt::core::DmtpDrafter* dmtp = nullptr;
