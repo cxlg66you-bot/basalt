@@ -64,7 +64,7 @@ int main() {
               c.qsa_targets == std::vector<int>({23, 27, 31, 35, 39}),
           "the target layers and the QSA target layers are read");
     check(c.gdn_layers == std::vector<int>({-1, -1, 34, 34, 38}), "the CLSM GDN layer map is read");
-    check(accepts(replace_once(base, "[-1, -1, 34, 34, 38]", "[null, null, 34, 34, 38]")), "null GDN map entries are -1");
+    check(accepts(replace_once(kBase, "[-1, -1, 34, 34, 38]", "[null, null, 34, 34, 38]")), "null GDN map entries are -1");
     check(c.qsp_core_k == 8192 && c.qsp_clusters == 1024 && c.qsp_cap == 256 && c.qsp_top == 2 &&
               c.qsp_translator == 384 && c.qsp_spine == 512 && c.qsp_heads == 8 && c.tail_inter == 2048 &&
               c.tail_heads == 16 && c.k_sel == 2048 && c.w_loc == 512 && c.pass1_topk == 1024,
