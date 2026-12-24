@@ -591,8 +591,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     };
 
     // The whole step has a fixed shape for a lone slot with an i8p head (no host syncs in the tail), so capture it
-    // once and replay; a capture or launch that fails turns graphs off for good and the step runs kernel by kernel.
-    const bool can_graph = im.graphs && im.head->i8p() != nullptr && in.slots == 1;
+    // once and replay; skip the graph on profiled passes (1, 16, every 64th) so log_prof() records stage timings.
+    const bool can_graph = !prof && im.graphs && im.head->i8p() != nullptr && in.slots == 1;
     if (can_graph) {
         if (im.graph == nullptr) {
             cudaGraph_t g = nullptr;

@@ -548,6 +548,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     const auto t_d0 = std::chrono::steady_clock::now();
     if (!dspine2.draft_greedy(in, ds_out_dev, s, e)) return {Status::Error, e};
     if (solo_hook_ != nullptr) (*solo_hook_)();
+    rank_ahead();   // rank the next adapt round while the GPU runs the draft step
     auto* state = solo_bound_ ? solo_bound_ : &ss;
     if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
         uint32_t rows[basalt::kernels::PLE_N_HEADS];

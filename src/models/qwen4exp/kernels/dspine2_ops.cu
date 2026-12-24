@@ -919,30 +919,30 @@ __global__ void cand_argmax_dense_k(const float* scores, const int32_t* ids, int
 __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* out, int K,
                             const Dspine2SampleParams* p, int step) {
     const int tid = threadIdx.x;
-    if (!p->drawn) {   // greedy: the argmax over the K candidate scores
-        __shared__ float bv[1024];
-        __shared__ int32_t bi[1024];
-        bv[tid] = (tid < K) ? scores[tid] : -1.0e30f;
-        bi[tid] = tid;
+    __shared__ float red[32];
+    __shared__ int32_t red_i[32];
+    if (!p->drawn) {   // greedy: parallel argmax over the K candidate scores (lowest index breaks ties)
+        float bv = (tid < K) ? scores[tid] : -1.0e30f;
+        int32_t bi = tid;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31) == 0) { red[tid >> 5] = bv; red_i[tid >> 5] = bi; }
         __syncthreads();
         if (tid == 0) {
-            float b = -1.0e30f;
-            int32_t bt = 0;
-            for (int i = 0; i < K; ++i)
-                if (bv[i] > b) {
-                    b = bv[i];
-                    bt = bi[i];
-                }
+            float b = red[0];
+            int32_t bt = red_i[0];
+            for (int i = 1; i < 32; ++i)
+                if (red[i] > b || (red[i] == b && red_i[i] < bt)) { b = red[i]; bt = red_i[i]; }
             out[0] = ids[bt];
         }
         return;
     }
     const float inv_t = 1.0f / p->temp;
-    __shared__ float red[32];
-    __shared__ float prob[1024];
-    __shared__ int surv_idx[1024];
-    __shared__ float surv_p[1024];
-    __shared__ int n_surv;
+    __shared__ float sp[1024];
+    __shared__ int32_t si[1024];
     const float v = (tid < K) ? scores[tid] * inv_t : -1.0e30f;
     float m = v;
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -965,37 +965,33 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         red[0] = w;
     }
     __syncthreads();
-    const float p_ = (tid < K) ? e / red[0] : 0.0f;
-    prob[tid] = p_;
-    if (tid == 0) n_surv = 0;
+    // Sort all 1024 lanes descending by (prob, -idx) via bitonic sort (no O(K^2) rank scan or serial insertion sort).
+    sp[tid] = (tid < K) ? e / red[0] : -1.0f;
+    si[tid] = tid;
     __syncthreads();
-    int rank = 0;
-    if (tid < K)
-        for (int j = 0; j < K; ++j)
-            if (prob[j] > p_) ++rank;
-    if (tid < K && (p->top_k <= 0 || rank < p->top_k)) {
-        const int pos = atomicAdd(&n_surv, 1);
-        surv_idx[pos] = tid;
-        surv_p[pos] = p_;
+    for (int k = 2; k <= 1024; k <<= 1) {
+        const bool desc = (tid & k) == 0;
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const float pa = sp[tid], pb = sp[ixj];
+                const int32_t ia = si[tid], ib = si[ixj];
+                const bool a_better = (pa > pb) || (pa == pb && ia < ib);
+                if (desc ? !a_better : a_better) {
+                    sp[tid] = pb;
+                    si[tid] = ib;
+                    sp[ixj] = pa;
+                    si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
     }
-    __syncthreads();
     if (tid == 0) {
-        const int n = n_surv;
-        if (n == 0) {
+        const int n = (p->top_k > 0 && p->top_k < K) ? p->top_k : K;
+        if (n <= 0) {
             out[0] = ids[0];
             return;
-        }
-        for (int i = 1; i < n; ++i) {   // insertion sort the survivors by probability, descending
-            const float kp = surv_p[i];
-            const int ki = surv_idx[i];
-            int j = i - 1;
-            while (j >= 0 && surv_p[j] < kp) {
-                surv_p[j + 1] = surv_p[j];
-                surv_idx[j + 1] = surv_idx[j];
-                --j;
-            }
-            surv_p[j + 1] = kp;
-            surv_idx[j + 1] = ki;
         }
         uint32_t h = p->seed ^ ((uint32_t) step * 2654435761u);
         h ^= h >> 16;
@@ -1007,7 +1003,7 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         float mass = 0.0f;
         int cutoff = n - 1;
         for (int i = 0; i < n; ++i) {
-            mass += surv_p[i];
+            mass += sp[i];
             if (mass >= p->top_p) {
                 cutoff = i;
                 break;
@@ -1015,11 +1011,11 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         }
         const float target = u * mass;
         float cum = 0.0f;
-        int picked = surv_idx[cutoff];
+        int picked = si[cutoff];
         for (int i = 0; i <= cutoff; ++i) {
-            cum += surv_p[i];
+            cum += sp[i];
             if (target < cum) {
-                picked = surv_idx[i];
+                picked = si[i];
                 break;
             }
         }
