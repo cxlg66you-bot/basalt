@@ -334,14 +334,14 @@ void resolve_weights(const std::map<std::string, Json>& tens, uint8_t* w, Weight
 
 uint64_t Dspine2Drafter::plan_bytes(const Dspine2Config& c, const ModelGeometry& g, int sessions, int window_rows,
                                     uint64_t section_bytes, uint64_t head_bytes) {
-    using namespace dspine2;
+    (void) c;
     (void) g;
+    (void) sessions;
     (void) window_rows;
     (void) head_bytes;
-    // The weights are the whole section on the device.  The runtime's scratch (the block's activations, the QSP
-    // state and the tail walk) grows with the batch slots; the fixed part is the five layers' projections' tiles.
-    const uint64_t slots = (uint64_t) std::min(std::max(sessions, 1), kMaxSessions);
-    return section_bytes + (96ull << 20) + slots * ((uint64_t) c.block * (64ull << 10) + (1ull << 20));
+    // The section's weights, the pre-folded tables (the core embedding rows and joined projections) and the draft
+    // scratch for one sequence at a time (the full-vocabulary logits of the bridge and the tail's rescoring included).
+    return section_bytes + (256ull << 20);
 }
 
 uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
@@ -352,13 +352,8 @@ uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& voc
     (void) sessions;
     (void) head;
     (void) n_vocab;
-    // The target's head and embedding are bound in place (the drafter reads them through NativeHead / NativeEmbed):
-    // the binding allocates nothing yet; the QSP bridge's core rows are gathered into the scratch plan_bytes reserves.
+    // bind's allocations come out of plan_bytes' fixed part; the binding itself adds nothing beyond it.
     return 0;
-}
-
-Dspine2Drafter::~Dspine2Drafter() {
-    for (void* p : allocs_) cudaFree(p);
 }
 
 bool Dspine2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g,
@@ -389,17 +384,6 @@ bool Dspine2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     loaded_ = true;
     basalt::log::info("basalt dspine2", "DSpine2 drafter loaded: %d layers, block %d, %d proposals, %.1f MiB in the section",
                       c_.layers, c_.block, c_.proposals, (double) section.bytes / 1048576.0);
-    return true;
-}
-
-bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (!loaded_) { err = "dspine2: the drafter is not loaded"; return false; }
-    if (head == nullptr || !head->loaded() || (head->i8p() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
-        err = "dspine2: the target's head is not in a form the drafter reads";
-        return false;
-    }
-    if (n_vocab != c_.vocab) { err = "dspine2: the target's vocabulary is not the drafter's"; return false; }
-    if (native_embed() == nullptr) { err = "dspine2: the target's embedding is not the native table"; return false; }
     return true;
 }
 

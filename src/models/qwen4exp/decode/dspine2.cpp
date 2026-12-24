@@ -1,0 +1,529 @@
+// src/models/qwen4exp/decode/dspine2.cpp - the DSpine2 drafter's runtime: bind (pre-folded tables, scratch) and the
+// greedy draft step (entry, five layers with the QSA/GDN readers and the QSP bridge, pass-1 top-k and the tail walk).
+#include "basalt/models/qwen4exp/decode/dspine2.hpp"
+
+#include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace basalt::core {
+
+struct Dspine2Drafter::Impl {
+    cublasHandle_t blas = nullptr;
+    const NativeHead* head = nullptr;
+    int64_t n_vocab = 0;
+    std::vector<void*> allocs;
+    uint16_t *aux_norm5 = nullptr, *probs5x6 = nullptr, *emb_core = nullptr;
+    int32_t* core_ids32 = nullptr;
+    uint16_t* w_ena[4] = {};
+    uint16_t* w_hna[4] = {};
+    uint16_t* ab_w[5] = {};
+    float *qsp_alibi = nullptr, *tail_alibi = nullptr;
+    float beta[4] = {}, rscale[4] = {}, sscale[4] = {}, wscale[4] = {};
+    // scratch
+    float *ea_f32 = nullptr, *e_f32 = nullptr, *anc_rms = nullptr, *stats = nullptr, *slat = nullptr;
+    float *core_logits = nullptr, *dyn_logits = nullptr, *logits_full = nullptr, *logits7 = nullptr, *logits1 = nullptr;
+    float *agg = nullptr, *u = nullptr, *e_rows = nullptr, *pfx_kbuf = nullptr, *pfx_vbuf = nullptr, *xrow_f32 = nullptr;
+    float *wrow = nullptr, *ewmax = nullptr, *slat_s = nullptr;
+    uint16_t *ea = nullptr, *e_bf = nullptr, *aux_cat = nullptr, *aux_lat = nullptr, *tmp_h = nullptr, *h_fused = nullptr;
+    uint16_t *mtp_cat = nullptr, *si_cat = nullptr, *mtp_delta = nullptr, *si_lat = nullptr, *tail_delta = nullptr;
+    uint16_t *taps6 = nullptr, *base_ctx = nullptr, *raw_ctx5 = nullptr, *ctx5_n = nullptr, *ctx_delta = nullptr;
+    uint16_t *h = nullptr, *hn = nullptr, *ak = nullptr, *hn_conv = nullptr, *hq_in = nullptr, *hkv_in = nullptr;
+    uint16_t *q_raw = nullptr, *k_raw = nullptr, *v_raw = nullptr, *q_grp = nullptr, *k_blk = nullptr, *v_blk = nullptr;
+    uint16_t *ao_heads = nullptr, *ao = nullptr, *adapt_tmp = nullptr, *adapt_delta = nullptr;
+    uint16_t *qd = nullptr, *kbuf = nullptr, *vbuf = nullptr, *zsrc = nullptr, *ab = nullptr, *bnd_q = nullptr;
+    uint16_t *bnd_k = nullptr, *bnd_v = nullptr, *gdn_ogated = nullptr, *go = nullptr, *hd = nullptr, *latg = nullptr;
+    uint16_t *dyng = nullptr;
+    uint16_t *hq_n = nullptr, *rg = nullptr, *rd = nullptr, *vact = nullptr, *rup = nullptr, *hq = nullptr, *crl = nullptr;
+    int32_t *dyn_ids = nullptr, *top2 = nullptr, *cand = nullptr, *cur_tok = nullptr;
+    uint8_t* dyn_nov = nullptr;
+    uint16_t *p_core = nullptr, *p_dyn = nullptr, *e_pred = nullptr, *e_in7 = nullptr, *en7 = nullptr, *en_all = nullptr;
+    uint16_t *hn7 = nullptr, *hn_all = nullptr, *umod = nullptr, *steer_in = nullptr, *wproj = nullptr, *qsteer = nullptr;
+    uint16_t *gbuf = nullptr, *ubuf = nullptr, *mo = nullptr, *qkv = nullptr, *ao_p = nullptr, *pfx_delta = nullptr;
+    uint16_t* innov = nullptr;
+    uint16_t *xrow_bf = nullptr, *cat = nullptr, *in_lat = nullptr, *in_delta = nullptr, *m_out = nullptr, *hn_t = nullptr;
+    uint16_t *gu_g = nullptr, *gu_u = nullptr, *sw = nullptr, *swd = nullptr, *mn = nullptr;
+    float* act_f32 = nullptr;
+    void* xq = nullptr;
+    void* key = nullptr;
+};
+
+namespace {
+constexpr int H = dspine2::kHidden;
+
+uint16_t host_bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+}  // namespace
+
+Dspine2Drafter::~Dspine2Drafter() {
+    if (impl_ != nullptr) {
+        if (impl_->blas != nullptr) cublasDestroy(impl_->blas);
+        for (void* p : impl_->allocs) cudaFree(p);
+        delete impl_;
+        impl_ = nullptr;
+    }
+    for (void* p : allocs_) cudaFree(p);
+}
+
+bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    if (!loaded_) { err = "dspine2: the drafter is not loaded"; return false; }
+    if (head == nullptr || !head->loaded() || (head->i8p() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
+        err = "dspine2: the target's head is not in a form the drafter reads";
+        return false;
+    }
+    if (n_vocab != c_.vocab) { err = "dspine2: the target's vocabulary is not the drafter's"; return false; }
+    const NativeEmbed* emb = native_embed();
+    if (emb == nullptr) { err = "dspine2: the target's embedding is not the native table"; return false; }
+    if (impl_ != nullptr) return true;
+    Impl* im = new Impl();
+    impl_ = im;
+    im->head = head;
+    im->n_vocab = n_vocab;
+    if (cublasCreate(&im->blas) != CUBLAS_STATUS_SUCCESS) { err = "dspine2: cublasCreate failed"; return false; }
+    auto alloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "dspine2: out of device memory for its runtime"; return nullptr; }
+        im->allocs.push_back(p);
+        return p;
+    };
+    // pre-folded tables
+    if (!(im->aux_norm5 = (uint16_t*) alloc(5 * H * 2)) || !(im->probs5x6 = (uint16_t*) alloc(30 * 2)) ||
+        !(im->emb_core = (uint16_t*) alloc((size_t) dspine2::kQspCoreK * H * 2)) ||
+        !(im->core_ids32 = (int32_t*) alloc(dspine2::kQspCoreK * 4)))
+        return false;
+    for (int t = 0; t < 5; ++t)
+        cudaMemcpy(im->aux_norm5 + (size_t) t * H, wts_.aux_norms[t], H * 2, cudaMemcpyDeviceToDevice);
+    {
+        std::vector<float> lf(30);
+        cudaMemcpy(lf.data(), wts_.layer_fusion, 30 * 4, cudaMemcpyDeviceToHost);
+        std::vector<uint16_t> pb(30);
+        for (int l = 0; l < 5; ++l) {
+            float mx = -1e30f;
+            for (int t = 0; t < 6; ++t) mx = std::fmax(mx, lf[l * 6 + t]);
+            float sum = 0.0f;
+            for (int t = 0; t < 6; ++t) sum += std::exp(lf[l * 6 + t] - mx);
+            for (int t = 0; t < 6; ++t) pb[l * 6 + t] = host_bf(std::exp(lf[l * 6 + t] - mx) / sum);
+        }
+        cudaMemcpy(im->probs5x6, pb.data(), 30 * 2, cudaMemcpyHostToDevice);
+    }
+    {
+        std::vector<int64_t> ids(dspine2::kQspCoreK);
+        cudaMemcpy(ids.data(), wts_.core_ids, (size_t) dspine2::kQspCoreK * 8, cudaMemcpyDeviceToHost);
+        std::vector<int32_t> ids32(dspine2::kQspCoreK);
+        for (int i = 0; i < dspine2::kQspCoreK; ++i) ids32[i] = (int32_t) ids[i];
+        cudaMemcpy(im->core_ids32, ids32.data(), (size_t) dspine2::kQspCoreK * 4, cudaMemcpyHostToDevice);
+        float* tmp = (float*) alloc((size_t) dspine2::kQspCoreK * H * 4);
+        if (tmp == nullptr) return false;
+        emb->gather_dev(im->core_ids32, dspine2::kQspCoreK, tmp, nullptr);
+        kernels::d2_to_bf16(tmp, im->emb_core, (int64_t) dspine2::kQspCoreK * H, nullptr);
+        cudaDeviceSynchronize();
+        cudaFree(tmp);
+        im->allocs.back() = nullptr;   // freed; keep the slot harmlessly (cudaFree(nullptr) is a no-op)
+    }
+    for (int li = 0; li < 4; ++li) {
+        im->w_ena[li] = (uint16_t*) alloc(2560ull * H * 2);
+        im->w_hna[li] = (uint16_t*) alloc(1536ull * H * 2);
+        if (!im->w_ena[li] || !im->w_hna[li]) return false;
+        uint16_t* e = im->w_ena[li];
+        cudaMemcpy(e, wts_.pfx_k, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(e + 512ull * H, wts_.pfx_v, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(e + 1024ull * H, wts_.adj_v, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(e + 1536ull * H, wts_.gate_e, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(e + 2048ull * H, wts_.hops[li].steer_e_proj, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        uint16_t* n = im->w_hna[li];
+        cudaMemcpy(n, wts_.pfx_q, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(n + 512ull * H, wts_.gate_q, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(n + 1024ull * H, wts_.hops[li].ctx_mod, 512ull * H * 2, cudaMemcpyDeviceToDevice);
+    }
+    for (int li : {3, 4}) {
+        im->ab_w[li] = (uint16_t*) alloc(64ull * H * 2);
+        if (!im->ab_w[li]) return false;
+        cudaMemcpy(im->ab_w[li], wts_.layers[li].gdn_in_proj_a, 32ull * H * 2, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(im->ab_w[li] + 32ull * H, wts_.layers[li].gdn_in_proj_b, 32ull * H * 2, cudaMemcpyDeviceToDevice);
+    }
+    // host scalars and the ALiBi tables
+    {
+        float raw[4], rr[4], ss[4], ws[4];
+        cudaMemcpy(raw, wts_.raw_inv_temp, 16, cudaMemcpyDeviceToHost);
+        cudaMemcpy(rr, wts_.read_res_scales, 16, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ss, wts_.steer_scales, 16, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ws, wts_.write_scales, 16, cudaMemcpyDeviceToHost);
+        for (int i = 0; i < 4; ++i) {
+            im->beta[i] = 0.5f + 11.5f / (1.0f + std::exp(-raw[i]));
+            im->rscale[i] = rr[i];
+            im->sscale[i] = ss[i];
+            im->wscale[i] = ws[i];
+        }
+        im->qsp_alibi = (float*) alloc(8 * 7 * 7 * 4);
+        im->tail_alibi = (float*) alloc(16 * 7 * 7 * 4);
+        if (!im->qsp_alibi || !im->tail_alibi) return false;
+        kernels::d2_alibi_table(im->qsp_alibi, 8, 7);
+        kernels::d2_alibi_table(im->tail_alibi, 16, 7);
+    }
+    // scratch (one sequence = 7 rows)
+    const int V = (int) n_vocab;
+    uint8_t* sc = (uint8_t*) alloc(96ull << 20);
+    if (sc == nullptr) return false;
+    size_t off = 0;
+    auto take = [&](size_t bytes) -> void* {
+        off = (off + 255) & ~(size_t) 255;
+        void* p = sc + off;
+        off += bytes;
+        return p;
+    };
+    const size_t rH = (size_t) 7 * H;
+    im->ea_f32 = (float*) take(H * 4);
+    im->e_f32 = (float*) take(H * 4);
+    im->ea = (uint16_t*) take(H * 2);
+    im->e_bf = (uint16_t*) take(H * 2);
+    im->aux_cat = (uint16_t*) take(5 * H * 2);
+    im->aux_lat = (uint16_t*) take(512 * 2);
+    im->tmp_h = (uint16_t*) take(H * 2);
+    im->h_fused = (uint16_t*) take(H * 2);
+    im->mtp_cat = (uint16_t*) take(2 * H * 2);
+    im->si_cat = (uint16_t*) take(2 * H * 2);
+    im->mtp_delta = (uint16_t*) take(H * 2);
+    im->si_lat = (uint16_t*) take(6 * 512 * 2);
+    im->tail_delta = (uint16_t*) take(6 * H * 2);
+    im->anc_rms = (float*) take(4);
+    im->taps6 = (uint16_t*) take(6 * H * 2);
+    im->base_ctx = (uint16_t*) take(H * 2);
+    im->raw_ctx5 = (uint16_t*) take(5 * H * 2);
+    im->ctx5_n = (uint16_t*) take(5 * H * 2);
+    im->ctx_delta = (uint16_t*) take(5 * H * 2);
+    im->h = (uint16_t*) take(rH * 2);
+    im->hn = (uint16_t*) take(rH * 2);
+    im->ak = (uint16_t*) take(7 * 512 * 2);
+    im->hn_conv = (uint16_t*) take(rH * 2);
+    im->hq_in = (uint16_t*) take(rH * 2);
+    im->hkv_in = (uint16_t*) take(rH * 2);
+    im->q_raw = (uint16_t*) take(7 * 8192 * 2);
+    im->k_raw = (uint16_t*) take(7 * 512 * 2);
+    im->v_raw = (uint16_t*) take(7 * 512 * 2);
+    im->q_grp = (uint16_t*) take(2 * 56 * 256 * 2);
+    im->k_blk = (uint16_t*) take(2 * 7 * 256 * 2);
+    im->v_blk = (uint16_t*) take(2 * 7 * 256 * 2);
+    im->ao_heads = (uint16_t*) take(7 * 4096 * 2);
+    im->stats = (float*) take(7 * 32 * 4);
+    im->ao = (uint16_t*) take(rH * 2);
+    im->adapt_tmp = (uint16_t*) take(7 * 256 * 2);
+    im->adapt_delta = (uint16_t*) take(rH * 2);
+    im->qd = (uint16_t*) take(7 * 2048 * 2);
+    im->kbuf = (uint16_t*) take(7 * 2048 * 2);
+    im->vbuf = (uint16_t*) take(7 * 4096 * 2);
+    im->zsrc = (uint16_t*) take(7 * 4096 * 2);
+    im->ab = (uint16_t*) take(7 * 64 * 2);
+    im->bnd_q = (uint16_t*) take(3 * 2048 * 2);
+    im->bnd_k = (uint16_t*) take(3 * 2048 * 2);
+    im->bnd_v = (uint16_t*) take(3 * 4096 * 2);
+    im->gdn_ogated = (uint16_t*) take(7 * 4096 * 2);
+    im->go = (uint16_t*) take(rH * 2);
+    im->hd = (uint16_t*) take(7 * 128 * 2);
+    im->slat = (float*) take(7 * 128 * 4);
+    im->latg = (uint16_t*) take(7 * 128 * 2);
+    im->dyng = (uint16_t*) take(rH * 2);
+    im->hq_n = (uint16_t*) take(6 * H * 2);
+    im->rg = (uint16_t*) take(6 * 384 * 2);
+    im->rd = (uint16_t*) take(6 * 384 * 2);
+    im->vact = (uint16_t*) take(6 * 384 * 2);
+    im->rup = (uint16_t*) take(6 * H * 2);
+    im->hq = (uint16_t*) take(6 * H * 2);
+    im->crl = (uint16_t*) take(6 * 1024 * 2);
+    im->top2 = (int32_t*) take(6 * 2 * 4);
+    im->dyn_ids = (int32_t*) take(6 * 512 * 4);
+    im->dyn_nov = (uint8_t*) take(6 * 512);
+    im->core_logits = (float*) take(6 * 8192 * 4);
+    im->dyn_logits = (float*) take(6 * 512 * 4);
+    im->p_core = (uint16_t*) take(6 * 8192 * 2);
+    im->p_dyn = (uint16_t*) take(6 * 512 * 2);
+    im->logits_full = (float*) take((size_t) 6 * V * 4);
+    im->e_pred = (uint16_t*) take(6 * H * 2);
+    im->e_rows = (float*) take((size_t) 6 * 512 * H * 4);
+    im->e_in7 = (uint16_t*) take(rH * 2);
+    im->en7 = (uint16_t*) take(rH * 2);
+    im->en_all = (uint16_t*) take(7 * 2560 * 2);
+    im->hn7 = (uint16_t*) take(rH * 2);
+    im->hn_all = (uint16_t*) take(7 * 1536 * 2);
+    im->agg = (float*) take(7 * 512 * 4);
+    im->u = (float*) take(7 * 512 * 4);
+    im->umod = (uint16_t*) take(7 * 512 * 2);
+    im->steer_in = (uint16_t*) take(7 * 1024 * 2);
+    im->wproj = (uint16_t*) take(rH * 2);
+    im->qsteer = (uint16_t*) take(rH * 2);
+    im->logits7 = (float*) take((size_t) 7 * V * 4);
+    im->logits1 = (float*) take((size_t) V * 4);
+    im->cand = (int32_t*) take(7 * 1024 * 4);
+    im->cur_tok = (int32_t*) take(4);
+    im->gbuf = (uint16_t*) take(7 * 6144 * 2);
+    im->ubuf = (uint16_t*) take(7 * 6144 * 2);
+    im->mo = (uint16_t*) take(rH * 2);
+    im->cat = (uint16_t*) take(3 * H * 2);
+    im->ewmax = (float*) take(4);
+    im->in_lat = (uint16_t*) take(384 * 2);
+    im->innov = (uint16_t*) take((H + 512) * 2);
+    im->in_delta = (uint16_t*) take(H * 2);
+    im->m_out = (uint16_t*) take(H * 2);
+    im->hn_t = (uint16_t*) take(H * 2);
+    im->gu_g = (uint16_t*) take(2048 * 2);
+    im->gu_u = (uint16_t*) take(2048 * 2);
+    im->sw = (uint16_t*) take(2048 * 2);
+    im->swd = (uint16_t*) take(H * 2);
+    im->mn = (uint16_t*) take(H * 2);
+    im->qkv = (uint16_t*) take(3 * H * 2);
+    im->pfx_kbuf = (float*) take(16 * 7 * 128 * 4);
+    im->pfx_vbuf = (float*) take(16 * 7 * 128 * 4);
+    im->ao_p = (uint16_t*) take(H * 2);
+    im->pfx_delta = (uint16_t*) take(H * 2);
+    im->xrow_f32 = (float*) take(H * 4);
+    im->xrow_bf = (uint16_t*) take(H * 2);
+    im->wrow = (float*) take(H * 4);
+    im->act_f32 = (float*) take(7 * H * 4);
+    const size_t xq_bytes = std::max(kernels::native_q8_1_bytes(H, 7), (size_t) 7 * H * 8 + 4096);
+    im->xq = take(xq_bytes);
+    im->key = take(256);
+    if (off > (96ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
+    cudaDeviceSynchronize();
+    return true;
+}
+
+bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cudaStream_t s, std::string& err) {
+    Impl& im = *impl_;
+    const int V = (int) c_.vocab;
+    const float eps = c_.eps;
+    const uint16_t* w = nullptr;
+    (void) w;
+    auto gemm = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
+        const float one = 1.0f, zero = 0.0f;
+        cublasSetStream(im.blas, s);
+        const cublasStatus_t st = cublasGemmEx(im.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &one, wt, CUDA_R_16BF, k,
+                                               x, CUDA_R_16BF, k, &zero, y, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F,
+                                               CUBLAS_GEMM_DEFAULT);
+        return st == CUBLAS_STATUS_SUCCESS;
+    };
+    auto gemm_nn = [&](const uint16_t* a, const uint16_t* b, uint16_t* y, int rows, int k, int n) -> bool {
+        // y [rows][n] = a [rows][k] (row-major) @ b [k][n] (row-major)
+        const float one = 1.0f, zero = 0.0f;
+        cublasSetStream(im.blas, s);
+        const cublasStatus_t st = cublasGemmEx(im.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, rows, k, &one, b, CUDA_R_16BF, n,
+                                               a, CUDA_R_16BF, k, &zero, y, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F,
+                                               CUBLAS_GEMM_DEFAULT);
+        return st == CUBLAS_STATUS_SUCCESS;
+    };
+    auto head_logits = [&](const uint16_t* x, int rows, float* logits) -> bool {
+        kernels::d2_to_f32(x, im.act_f32, (int64_t) rows * H, s);
+        if (im.head->i8p() != nullptr) {
+            kernels::w8a8_quantize(im.act_f32, im.key, H, rows, s);
+            kernels::i8p_head(im.head->i8p(), H, V, im.key, rows, logits, s);
+        } else {
+            kernels::native_quantize_q8_1(im.act_f32, im.xq, H, rows, s);
+            kernels::native_mmvq(im.head->type(), im.head->weights(), im.xq, logits, H, V, rows, s);
+        }
+        return true;
+    };
+    using namespace kernels;
+    using namespace dspine2;
+    bool ok = true;
+    for (int i = 0; i < in.slots && ok; ++i) {
+        const int32_t* atok = in.anc_tok + i;
+        const int32_t* apos = in.anc_pos + i;
+        const uint8_t* vp = in.valid_prev + i;
+        const uint16_t* hprev = in.h_prev + (size_t) i * H;
+        const uint16_t* aux = in.aux_prev + (size_t) i * 5 * H;
+        int32_t* outi = out_tok + (size_t) i * 7;
+        // 1. entry
+        native_embed()->gather_dev(atok, 1, im.ea_f32, s);
+        d2_to_bf16(im.ea_f32, im.ea, H, s);
+        d2_aux_norm5(aux, im.aux_norm5, vp, im.aux_cat, 1, H, eps, s);
+        ok = ok && gemm(im.aux_cat, wts_.aux_down, im.aux_lat, 1, 5 * H, 512);
+        d2_silu_bf16(im.aux_lat, im.aux_lat, 512, s);
+        ok = ok && gemm(im.aux_lat, wts_.aux_up, im.tmp_h, 1, 512, H);
+        d2_add_bf16(hprev, im.tmp_h, im.h_fused, H, s);
+        d2_entry_norm(im.ea, im.h_fused, vp, wts_.mtp_enorm, wts_.mtp_hnorm, wts_.slot_init_enorm,
+                      wts_.slot_init_hnorm, im.mtp_cat, im.si_cat, im.anc_rms, 1, H, eps, s);
+        ok = ok && gemm(im.mtp_cat, wts_.mtp_eh, im.mtp_delta, 1, 2 * H, H);
+        d2_scale_rows_bf16(im.mtp_delta, wts_.mtp_gate, 1, H, s);
+        ok = ok && gemm(im.si_cat, wts_.slot_init_down, im.si_lat, 1, 2 * H, 6 * 512);
+        d2_silu_bf16(im.si_lat, im.si_lat, 6 * 512, s);
+        for (int j = 0; j < 6 && ok; ++j)
+            ok = ok && gemm(im.si_lat + j * 512, wts_.slot_init_up + (size_t) j * 512 * H, im.tail_delta + j * H, 1,
+                            512, H);
+        d2_taps6(aux, hprev, vp, im.taps6, H, s);
+        ok = ok && gemm(im.taps6, wts_.context_proj, im.base_ctx, 1, 6 * H, H);
+        d2_ctx5(im.base_ctx, im.taps6, im.probs5x6, im.raw_ctx5, H, s);
+        d2_rmsnorm_bf16(im.raw_ctx5, wts_.context_norm, im.ctx5_n, 5, H, eps, s);
+        for (int l = 0; l < 5 && ok; ++l) {
+            ok = ok && gemm(im.ctx5_n + l * H, wts_.layers[l].ctx_inject_proj, im.tmp_h, 1, H, H);
+            d2_scale_rows_bf16(im.tmp_h, wts_.layers[l].ctx_inject_gate, 1, H, s);
+            cudaMemcpyAsync(im.ctx_delta + l * H, im.tmp_h, H * 2, cudaMemcpyDeviceToDevice, s);
+        }
+        d2_slot_init(im.ea, im.mtp_delta, im.tail_delta, wts_.slot_init_embed, im.anc_rms, vp, im.ctx_delta,
+                     wts_.layers[0].in_norm, im.h, im.hn, 1, H, eps, s);
+        // 2. five layers
+        for (int li = 0; li < 5 && ok; ++li) {
+            const LayerWeights& L = wts_.layers[li];
+            ok = ok && gemm(im.hn, L.attn_conv_proj, im.ak, 7, H, 512);
+            d2_conv2_prep(im.hn, im.ak, L.attn_conv_base, im.hn_conv, 1, H, s);
+            if (li == 0) {
+                ok = ok && gemm(im.hn_conv, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
+                     gemm(im.hn_conv, L.qsa_k_proj, im.k_raw, 7, H, 512) &&
+                     gemm(im.hn_conv, L.qsa_v_proj, im.v_raw, 7, H, 512);
+            } else {
+                d2_steer_add(im.hn_conv, im.qsteer, im.hq_in, im.hkv_in, (int64_t) 7 * H, s);
+                ok = ok && gemm(im.hq_in, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
+                     gemm(im.hkv_in, L.qsa_k_proj, im.k_raw, 7, H, 512) &&
+                     gemm(im.hkv_in, L.qsa_v_proj, im.v_raw, 7, H, 512);
+            }
+            d2_qsa_prep(im.q_raw, im.k_raw, im.v_raw, apos, L.qsa_q_norm, L.qsa_k_norm, L.qsa_q_scale, im.q_grp,
+                        im.k_blk, im.v_blk, 1, 7, eps, s);
+            d2_qsa_attn(im.q_grp, im.k_blk, im.v_blk, im.q_raw, in.qsa_k[li], in.qsa_v[li], in.qsa_page[li],
+                        in.qsa_page_size, in.qsa_sel[li] + (size_t) i * kKSel, in.qsa_cnt + i, L.qsa_sink_logits,
+                        im.ao_heads, im.stats, 1, 7, kKSel, s);
+            ok = ok && gemm(im.ao_heads, L.qsa_o_proj, im.ao, 7, 4096, H);
+            if (li >= 2 && ok) {
+                const bool wy = li >= 3;
+                ok = ok && gemm(im.hq_in, L.gdn_q_proj, im.qd, 7, H, 2048) &&
+                     gemm(im.hn_conv, L.gdn_in_proj_z, im.zsrc, 7, H, 4096);
+                const uint16_t* bnd = in.gdn_bnd[li - 2] + (size_t) i * 3 * H;
+                ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
+                if (wy) {
+                    ok = ok && gemm(im.hn_conv, L.gdn_kv_proj, im.kbuf, 7, H, 2048) &&
+                         gemm(im.hn_conv, L.gdn_kv_proj + (size_t) 2048 * H, im.vbuf, 7, H, 4096) &&
+                         gemm(im.hn_conv, im.ab_w[li], im.ab, 7, H, 64) &&
+                         gemm(bnd, L.gdn_kv_proj, im.bnd_k, 3, H, 2048) &&
+                         gemm(bnd, L.gdn_kv_proj + (size_t) 2048 * H, im.bnd_v, 3, H, 4096);
+                }
+                d2_gdn_reader(im.qd, im.zsrc, wy ? im.kbuf : nullptr, wy ? im.vbuf : nullptr, wy ? im.ab : nullptr,
+                              L.gdn_conv_q, L.gdn_conv_kv, L.gdn_dt_bias, L.gdn_A_log, im.bnd_q, wy ? im.bnd_k : nullptr,
+                              wy ? im.bnd_v : nullptr, in.gdn_bnd_valid + (size_t) i * 3, L.gdn_norm,
+                              in.gdn_state[li - 2], in.gdn_state_slot_stride, in.gdn_state_head_stride,
+                              in.gdn_slot + i, vp, im.gdn_ogated, 1, 7, wy ? 1 : 0, eps, s);
+                ok = ok && gemm(im.gdn_ogated, L.gdn_out_proj, im.go, 7, 4096, H);
+                d2_slat(im.stats, L.gate_s_down, L.gate_s_down_bias, im.slat, 7, s);
+                ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
+                d2_lat_g(im.hd, im.slat, im.latg, 7 * 128, s);
+                ok = ok && gemm(im.latg, L.gate_up, im.dyng, 7, 128, H);
+            }
+            // o_adapt: ao += linear(silu(linear(ao, down)), up)
+            ok = ok && gemm(im.ao, L.qsa_o_adapt_down, im.adapt_tmp, 7, H, 256);
+            d2_silu_bf16(im.adapt_tmp, im.adapt_tmp, 7 * 256, s);
+            ok = ok && gemm(im.adapt_tmp, L.qsa_o_adapt_up, im.adapt_delta, 7, 256, H);
+            d2_add_bf16(im.ao, im.adapt_delta, im.ao, 7 * H, s);
+            if (li >= 2) d2_clsm_gate_add(im.ao, im.go, im.dyng, L.gate_base_scale, 7, H, s);
+            // attention finish: h = res(h) + conv(ao), hn = rmsnorm(h, post_norm)
+            d2_conv2_finish(im.ao, im.ak, L.attn_conv_base, im.h, nullptr, L.post_norm, im.h, im.hn, 1, H, eps, 0, 1, s);
+            // MLP
+            ok = ok && gemm(im.hn, L.mlp_conv_proj, im.ak, 7, H, 512);
+            d2_conv2_prep(im.hn, im.ak, L.mlp_conv_base, im.hn_conv, 1, H, s);
+            ok = ok && gemm(im.hn_conv, L.mlp_gate, im.gbuf, 7, H, 6144) &&
+                 gemm(im.hn_conv, L.mlp_up, im.ubuf, 7, H, 6144);
+            d2_swiglu_bf16(im.gbuf, im.ubuf, im.gbuf, 7 * 6144, s);
+            ok = ok && gemm(im.gbuf, L.mlp_down, im.mo, 7, 6144, H);
+            if (li < 4) {
+                d2_conv2_finish(im.mo, im.ak, L.mlp_conv_base, im.h, nullptr, nullptr, im.h, nullptr, 1, H, eps, 0, 0, s);
+                // QSP bridge hop
+                const HopWeights& hp = wts_.hops[li];
+                d2_rmsnorm_snd6(im.h, hp.read_norm, im.hq_n, H, eps, s);
+                ok = ok && gemm(im.hq_n, hp.read_gate, im.rg, 6, H, 384) &&
+                     gemm(im.hq_n, hp.read_down, im.rd, 6, H, 384);
+                d2_swiglu_bf16(im.rg, im.rd, im.vact, 6 * 384, s);
+                ok = ok && gemm(im.vact, hp.read_up, im.rup, 6, 384, H);
+                d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
+                d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
+                ok = ok && head_logits(im.hq, 6, im.logits_full);
+                d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
+                ok = ok && gemm(im.hq, hp.cluster_router, im.crl, 6, H, 1024);
+                for (int r = 0; r < 6; ++r) d2_top2(im.crl + r * 1024, im.top2 + r * 2, s);
+                d2_cluster_select(im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6, s);
+                d2_clamp_ids(im.dyn_ids, 6 * 512, V, s);
+                d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
+                d2_mask_neg_inf(im.dyn_logits, im.dyn_nov, 6 * 512, s);
+                d2_qsp_softmax(im.core_logits, im.dyn_logits, im.p_core, im.p_dyn, 6, 512, im.beta[li], s);
+                ok = ok && gemm_nn(im.p_core, im.emb_core, im.e_pred, 6, 8192, H);
+                native_embed()->gather_dev(im.dyn_ids, 6 * 512, im.e_rows, s);
+                d2_weighted_acc(im.p_dyn, im.e_rows, im.e_pred, 6, 512, H, s);
+                cudaMemcpyAsync(im.e_in7, im.ea, H * 2, cudaMemcpyDeviceToDevice, s);
+                cudaMemcpyAsync(im.e_in7 + H, im.e_pred, 6 * H * 2, cudaMemcpyDeviceToDevice, s);
+                d2_rmsnorm_bf16(im.e_in7, hp.emb_norm, im.en7, 7, H, eps, s);
+                ok = ok && gemm(im.en7, im.w_ena[li], im.en_all, 7, H, 2560);
+                d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, s);
+                ok = ok && gemm(im.hn7, im.w_hna[li], im.hn_all, 7, H, 1536);
+                d2_qsp_attn(im.hn_all, im.en_all, im.qsp_alibi, im.agg, 1, s);
+                d2_qsp_gate(im.hn_all, im.en_all, im.agg, wts_.gate_biases + li * 512,
+                            wts_.rec_gate_biases + (li > 0 ? li - 1 : 0) * 512, im.u, im.umod, im.steer_in, 1,
+                            li > 0 ? 1 : 0, s);
+                ok = ok && gemm(im.umod, hp.write_proj, im.wproj, 7, 512, H);
+                d2_qsp_writeback(im.h, im.wproj, im.ctx_delta + (li + 1) * H, vp, wts_.layers[li + 1].in_norm, im.h,
+                                 im.hn, 1, H, im.wscale[li], eps, s);
+                ok = ok && gemm(im.steer_in, hp.steer_out_proj, im.qsteer, 7, 1024, H);
+                d2_scale_bf16(im.qsteer, im.sscale[li], 7 * H, s);
+            } else {
+                d2_conv2_finish(im.mo, im.ak, L.mlp_conv_base, im.h, nullptr, wts_.norm, im.h, im.hn, 1, H, eps, 0, 1, s);
+            }
+        }
+        if (!ok) break;
+        // 3. pass-1 top-k over the full vocabulary
+        head_logits(im.hn, 7, im.logits7);
+        d2_topk_vocab(im.logits7, im.cand, 7, V, 1024, s);
+        // 4. the tail walk
+        for (int step = 0; step < 7 && ok; ++step) {
+            if (step == 0) cudaMemcpyAsync(im.cur_tok, atok, 4, cudaMemcpyDeviceToDevice, s);
+            cudaStreamSynchronize(s);
+            int32_t tid = 0;
+            cudaMemcpy(&tid, im.cur_tok, 4, cudaMemcpyDeviceToHost);
+            if (tid < 0) tid = 0;
+            if (tid >= V) tid = V - 1;
+            native_embed()->gather_dev(im.cur_tok, 1, im.e_f32, s);
+            d2_to_bf16(im.e_f32, im.e_bf, H, s);
+            if (im.head->i8p() != nullptr) {
+                d2_i8p_row(im.head->i8p(), V, tid, im.wrow, s);
+            } else {
+                kernels::iq_dequant_f32(im.head->type(),
+                                        (const uint8_t*) im.head->weights() + (size_t) tid * im.head->row_bytes(), H,
+                                        im.wrow, s);
+            }
+            d2_cat_norm_prep(im.e_bf, im.wrow, im.e_in7 + (size_t) step * H, im.u + step * 512, wts_.tail_embed_norm,
+                             wts_.tail_lm_norm, wts_.innov_norm, wts_.spine_norm, im.cat, im.ewmax, im.innov, 1, H, eps,
+                             s);
+            ok = ok && gemm(im.innov, wts_.innov_down, im.vact, 1, H + 512, 384);
+            d2_silu_bf16(im.vact, im.vact, 384, s);
+            ok = ok && gemm(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
+            d2_tail_finish(im.hn + (size_t) step * H, im.in_delta, wts_.tail_h_norm, im.m_out, im.hn_t, im.cat, 1, H,
+                           eps, s);
+            ok = ok && gemm(im.cat, wts_.tail_gate, im.gu_g, 1, 3 * H, 2048) &&
+                 gemm(im.cat, wts_.tail_up, im.gu_u, 1, 3 * H, 2048);
+            d2_swiglu_bf16(im.gu_g, im.gu_u, im.sw, 2048, s);
+            ok = ok && gemm(im.sw, wts_.tail_down, im.swd, 1, 2048, H);
+            d2_add_and_rmsnorm(im.m_out, im.swd, wts_.tail_pfx_norm, im.mn, 1, H, eps, s);
+            ok = ok && gemm(im.mn, wts_.tail_pfx_q, im.qkv, 1, H, H) &&
+                 gemm(im.mn, wts_.tail_pfx_k, im.qkv + H, 1, H, H) &&
+                 gemm(im.mn, wts_.tail_pfx_v, im.qkv + 2 * H, 1, H, H);
+            d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
+            ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
+            d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);
+            d2_to_bf16(im.xrow_f32, im.xrow_bf, H, s);
+            head_logits(im.xrow_bf, 1, im.logits1);
+            d2_cand_argmax(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, V, 1024, s);
+            cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
+        }
+    }
+    if (!ok) err = "dspine2: a draft GEMM failed on the device";
+    return ok;
+}
+
+}  // namespace basalt::core

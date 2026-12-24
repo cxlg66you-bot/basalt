@@ -23,6 +23,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -184,6 +186,30 @@ struct Weights {
 
 }  // namespace dspine2
 
+/// The target state one draft step reads (device pointers, `slots` sequences of up to 64 in one call; the drafter runs
+/// slot by slot): the anchor token and its position, whether the previous position is valid, the target's last hidden
+/// (h_prev) and five aux layer taps, the five target QSA caches (fp16 paged pools, page tables, the selected cells and
+/// their counts) and the target GDN state with its three boundary hidden rows per drafter layer 2..4.
+struct Dspine2Inputs {
+    int slots = 0;
+    const int32_t* anc_tok = nullptr;       ///< [slots]
+    const int32_t* anc_pos = nullptr;       ///< [slots]
+    const uint8_t* valid_prev = nullptr;    ///< [slots]
+    const uint16_t* h_prev = nullptr;       ///< [slots][2048] bf16
+    const uint16_t* aux_prev = nullptr;     ///< [slots][5][2048] bf16
+    const uint16_t* qsa_k[5] = {};          ///< [pages][2][page_size][256] fp16, per drafter layer
+    const uint16_t* qsa_v[5] = {};
+    const int32_t* qsa_page[5] = {};        ///< logical page -> physical page (null: unpaged)
+    int qsa_page_size = 1;
+    const int32_t* qsa_sel[5] = {};         ///< [slots][2048] logical cells
+    const int32_t* qsa_cnt = nullptr;       ///< [slots]
+    const float* gdn_state[3] = {};         ///< per drafter layer 2..4: [state slots][32][128][128] f32
+    int64_t gdn_state_slot_stride = 0, gdn_state_head_stride = 0;
+    const int32_t* gdn_slot = nullptr;      ///< [slots]
+    const uint16_t* gdn_bnd[3] = {};        ///< per drafter layer 2..4: [slots][3][2048] bf16 target GDN inputs
+    const uint8_t* gdn_bnd_valid = nullptr; ///< [slots][3]
+};
+
 class Dspine2Drafter {
 public:
     Dspine2Drafter() = default;
@@ -202,8 +228,11 @@ public:
     /// meta.dspine2.tensors and holds `sessions` sessions' scratch.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
               int window_rows, std::string& err, bool mapped_shared = false);
-    /// Binds the target's head (and embedding) the drafter reads its proposals and the QSP bridge through.
+    /// Binds the target's head (and embedding) the drafter reads its proposals and the QSP bridge through, allocates
+    /// the draft scratch and pre-folded tables.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// One greedy draft step: `slots` sequences, each producing seven proposal tokens into out_tok [slots * 7].
+    bool draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cudaStream_t s, std::string& err);
     bool on() const { return loaded_; }
     const Dspine2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
@@ -217,6 +246,8 @@ private:
     uint8_t* w_ = nullptr;   ///< the section's bytes on the device
     FileRange vocab_;
     dspine2::Weights wts_;
+    struct Impl;
+    Impl* impl_ = nullptr;
 };
 
 }  // namespace basalt::core

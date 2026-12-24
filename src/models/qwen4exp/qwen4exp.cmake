@@ -63,6 +63,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/dspine2_ops.cu
   src/models/qwen4exp/kernels/dspine2_ops_gdn.cu
+  src/models/qwen4exp/kernels/dspine2_ops2.cu
   src/models/qwen4exp/kernels/tp_qwen4.cu
 )
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
@@ -137,6 +138,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
+  src/models/qwen4exp/decode/dspine2.cpp
   src/models/qwen4exp/decode/dspine2_config.cpp
   src/models/qwen4exp/decode/dspine2_load.cpp
   src/models/qwen4exp/decode/dmtp.cpp

@@ -122,6 +122,21 @@ void d2_pfx7_attn(const uint16_t* qkv, float* k_buf, float* v_buf, const float* 
 // out[d] = int8 code of row r of the i8p planes times the row scale, as float.
 void d2_i8p_row(const void* planes, int64_t n_out, int row, float* out, void* stream);
 
+// ---- small assembly helpers (dspine2_ops2.cu) ----
+void d2_taps6(const uint16_t* aux_prev, const uint16_t* h_prev, const uint8_t* valid, uint16_t* out, int D,
+              void* stream);
+void d2_ctx5(const uint16_t* base_ctx, const uint16_t* taps6, const uint16_t* probs, uint16_t* out, int D, void* stream);
+void d2_rmsnorm_snd6(const uint16_t* h, const uint16_t* norm_w, uint16_t* out, int D, float eps, void* stream);
+void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n,
+                  void* stream);
+void d2_top2(const uint16_t* logits, int32_t* out, void* stream);
+void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,
+                       int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, void* stream);
+void d2_clamp_ids(int32_t* ids, int64_t n, int V, void* stream);
+void d2_lat_g(const uint16_t* hd, const float* s_lat, uint16_t* out, int64_t n, void* stream);
+void d2_slat(const float* stats, const float* s_down, const float* bias, float* out, int64_t rows, void* stream);
+void d2_mask_neg_inf(float* out, const uint8_t* nov, int64_t n, void* stream);
+
 // ---- ALiBi tables (host computes, small device uploads handled by the caller) ----
 void d2_alibi_table(float* out, int n_heads, int rows);
 
