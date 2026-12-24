@@ -283,6 +283,7 @@ private:
     // the DSpine2 drafter's capture and rolling boundary: buffers the verifier fills per window row
     basalt::core::Dspine2Capture ds_cap{};
     int32_t* ds_cap_sel_dev{};
+    int32_t* ds_qsa_cur_dev{};   ///< [5][2048] int32: the anchor row's curated QSA selection (local window + sparse)
     uint16_t* ds_cap_gdn_dev{};
     float* ds_tap_dev{};
     uint16_t* ds_bnd_dev{};   ///< [2][3][2048] bf16: the last committed rows of GDN layers 34 and 38

@@ -452,6 +452,10 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     in.valid_prev = ds_zero_valid_dev;
     in.h_prev = ds_aux_dev + (size_t) 5 * H;
     in.aux_prev = ds_aux_dev;
+    // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
+    // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
+    basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,
+                                   (int) pos, 512, 2048, ds_qsa_cur_dev, s);
     static const int kQsaLayers[5] = {23, 27, 31, 35, 39};
     for (int i = 0; i < 5; ++i) {
         const int l = kQsaLayers[i];
@@ -494,10 +498,10 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
             if (qs.k_pool == nullptr || qs.v_pool == nullptr)
                 return {Status::Error, "dspine2: the target's fp16 QSA pools are missing"};
         }
-        in.qsa_sel[i] = ds_cap_sel_dev + ((size_t) i * ds_cap.rows + ds_keep_row) * 2048;
+        in.qsa_sel[i] = ds_qsa_cur_dev + (size_t) i * 2048;
     }
     in.qsa_page_size = basalt::kernels::qsa_real_shapes().page_size;
-    in.qsa_cnt = ds_cnt_dev;
+    in.qsa_cnt = nullptr;   // the curated selection is -1 padded to 2048; the reader skips the padding
     const int64_t gdn_floats = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     if (st.gdn_state == nullptr) return {Status::Error, "dspine2: the target has no GDN state"};

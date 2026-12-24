@@ -50,6 +50,10 @@ void d2_conv2_finish(const uint16_t* sub, const uint16_t* c, const uint16_t* bas
 void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v_raw, const int32_t* pos,
                  const uint16_t* q_norm, const uint16_t* k_norm, const uint16_t* q_scale, uint16_t* q_grp,
                  uint16_t* k_blk, uint16_t* v_blk, int M, int B, float eps, void* stream);
+/// Curate the target's QSA selection of the anchor row into the reference drafter's form: the last w_loc
+/// positions plus up to k_sel - w_loc sparse cells before them, -1 padded to k_sel. raw5 is layer 0's captured
+/// row, layer_stride the five layers' row stride; out5 is [5][k_sel].
+void d2_qsa_curate(const int32_t* raw5, int64_t layer_stride, int pos, int w_loc, int k_sel, int32_t* out5, void* stream);
 /// One target QSA cache for the drafter's reader (the stored form and its pools; see decode/dspine2.hpp's ref).
 struct Dspine2KvCache {
     const uint8_t* k_pool = nullptr;

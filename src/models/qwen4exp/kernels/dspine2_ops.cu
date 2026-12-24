@@ -913,6 +913,29 @@ void d2_qsa_prep(const uint16_t* q_raw, const uint16_t* k_raw, const uint16_t* v
     qsa_prep_k<<<dim3((unsigned) (M * B), 18), 256, 0, (cudaStream_t) stream>>>(q_raw, k_raw, v_raw, pos, q_norm, k_norm,
                                                                                q_scale, q_grp, k_blk, v_blk, B, eps);
 }
+// The target's QSA selection of the anchor row, curated the way the reference drafter reads it: the last w_loc
+// positions of the sequence (the local window, always kept) plus up to k_sel - w_loc sparse cells from the raw
+// ascending selection that fall before that window, -1 padded out to k_sel. raw5 points at layer 0's captured
+// row; layer_stride separates the five QSA layers' rows; out5 is [5][k_sel].
+__global__ void qsa_curate_k(const int32_t* raw5, int64_t layer_stride, int pos, int w_loc, int k_sel, int32_t* out5) {
+    const int layer = blockIdx.x;
+    const int32_t* raw = raw5 + (int64_t) layer * layer_stride;
+    int32_t* out = out5 + (int64_t) layer * k_sel;
+    const int n_tail = pos < w_loc ? pos : w_loc;
+    const int tail_start = pos - n_tail;
+    const int cap = k_sel - n_tail;
+    int n_sp = 0;
+    for (int k = 0; k < k_sel && n_sp < cap; ++k) {
+        const int c = raw[k];
+        if (c < 0 || c >= tail_start) break;   // ascending: the rest are inside the window or invalid
+        out[n_sp++] = c;
+    }
+    for (int j = 0; j < n_tail; ++j) out[n_sp + j] = tail_start + j;
+    for (int j = n_sp + n_tail; j < k_sel; ++j) out[j] = -1;
+}
+void d2_qsa_curate(const int32_t* raw5, int64_t layer_stride, int pos, int w_loc, int k_sel, int32_t* out5, void* stream) {
+    qsa_curate_k<<<5, 1, 0, (cudaStream_t) stream>>>(raw5, layer_stride, pos, w_loc, k_sel, out5);
+}
 void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v_blk, const uint16_t* q_raw,
                  const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
                  uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream) {
