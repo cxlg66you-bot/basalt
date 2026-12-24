@@ -286,7 +286,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             std::string dr_s, tg_s;
             for (int j = 0; j < T - 1 && j < 7; ++j) {
                 dr_s += " " + std::to_string(sl.dr[j]);
-                tg_s += " " + std::to_string(out_[(size_t) (j + 1)]);
+                tg_s += " " + std::to_string(out_[(size_t) j]);
             }
             basalt::log::info("basalt dspine2", "dbg parity w%d: T=%d acc=%d drafts[%s ] target[%s ]",
                               dbg_p, T, a, dr_s.c_str(), tg_s.c_str());

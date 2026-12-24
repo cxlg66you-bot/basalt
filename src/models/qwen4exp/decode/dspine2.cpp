@@ -361,8 +361,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         ok = ok && gemm(im.si_cat, wts_.slot_init_down, im.si_lat, 1, 2 * H, 6 * 512);
         d2_silu_bf16(im.si_lat, im.si_lat, 6 * 512, s);
         for (int j = 0; j < 6 && ok; ++j)
-            ok = ok && gemm(im.si_lat + j * 512, wts_.slot_init_up + (size_t) j * 512 * H, im.tail_delta + j * H, 1,
-                            512, H);
+            ok = ok && gemm_nn(im.si_lat + j * 512, wts_.slot_init_up + (size_t) j * 512 * H, im.tail_delta + j * H, 1,
+                               512, H);
         d2_taps6(aux, hprev, vp, im.taps6, H, s);
         ok = ok && gemm(im.taps6, wts_.context_proj, im.base_ctx, 1, 6 * H, H);
         d2_ctx5(im.base_ctx, im.taps6, im.probs5x6, im.raw_ctx5, H, s);

@@ -139,8 +139,8 @@ void d2_top2(const uint16_t* logits, int32_t* out, void* stream) {
 }
 void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,
                        int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, void* stream) {
-    cluster_select_k<<<dim3(1, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(top2, cluster_token_ids,
-                                                                              cluster_is_novel, dyn_ids, dyn_nov, rows);
+    cluster_select_k<<<dim3(1, (unsigned) (rows * 2)), 256, 0, (cudaStream_t) stream>>>(
+        top2, cluster_token_ids, cluster_is_novel, dyn_ids, dyn_nov, rows);
 }
 void d2_clamp_ids(int32_t* ids, int64_t n, int V, void* stream) {
     clamp_ids_k<<<256, 256, 0, (cudaStream_t) stream>>>(ids, n, V);

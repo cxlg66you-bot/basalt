@@ -120,14 +120,18 @@ __global__ void __launch_bounds__(128) gdn_reader_k(
     }
     __syncthreads();
 
-    // the target GDN state read: r_q[s][d] = sum_j q[s][j] * state[d][j]
+    // the target GDN state read: Basalt stores state as [S=128, h_v=32, S=128] with value heads permuted by
+    // gdn_block_source(32, 16) = (h % 16) * 2 + h / 16 (tools/convert/model_sections.py), so HF head hv lives at
+    // (hv & 1) * 16 + (hv >> 1) and r_q[s][d] = sum_j q[s][j] * state[j][b_head][d].
+    (void) ss_head;
     float rq[7] = {}, rk[7] = {};
     if (valid_prev[m] && slot[m] >= 0) {
-        const float* st = state + (size_t) slot[m] * ss_slot + (size_t) hv * ss_head;
+        const int b_head = (hv & 1) * 16 + hk;
+        const float* st = state + (size_t) slot[m] * ss_slot;
         for (int s = 0; s < 7; ++s) {
             float a = 0.0f, b = 0.0f;
             for (int j = 0; j < 128; ++j) {
-                const float sv = st[d * 128 + j];
+                const float sv = st[((size_t) j * 32 + b_head) * 128 + d];
                 a += sh_q[s][j] * sv;
                 if (wy) b += sh_k[s][j] * sv;
             }

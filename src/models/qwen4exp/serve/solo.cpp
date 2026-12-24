@@ -152,6 +152,12 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
         if (const Result zr = zero_slot(b, r.n_tokens); !zr.ok()) return zr;
     }
+    if (ds_on && (r.pos == 0 || r.pos != ds_last_pos + 1)) {
+        ds_filled = 0;
+        ds_last_pos = -2;
+        ds_keep_row = -1;
+        if (ds_bnd_dev != nullptr) cudaMemsetAsync(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2, ver.stream());
+    }
     if (r.pos > 0) { if (const Result pr = privatize_slot(b, r.pos); !pr.ok()) return pr; }
     if (const Result br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) return br;
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
@@ -421,16 +427,18 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
     if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
+    // solo_kept deferred the GPU commit graph; flush and wait so st.gdn_state includes the kept window's tokens
+    if (!ver.wait_commit(e)) return {Status::Error, e};
     const cudaStream_t s = ver.stream();
     const auto& st = solo_bound_ ? *solo_bound_ : ss;
     const int H = 2048;
     int32_t tok = anchor, apos = (int32_t) pos, cnt = (int32_t) std::min<int64_t>(pos, 2048), zero = 0;
     uint8_t vp = 1;
-    cudaMemcpy(ds_anc_tok_dev, &tok, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(ds_anc_pos_dev, &apos, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(ds_cnt_dev, &cnt, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(ds_slot_dev, &zero, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(ds_zero_valid_dev, &vp, 1, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(ds_anc_tok_dev, &tok, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(ds_anc_pos_dev, &apos, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(ds_cnt_dev, &cnt, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(ds_slot_dev, &zero, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(ds_zero_valid_dev, &vp, 1, cudaMemcpyHostToDevice, s);
     basalt::kernels::d2_to_bf16(ds_tap_dev + (size_t) ds_keep_row * 6 * H, ds_aux_dev, 6 * H, s);
     uint8_t bv[3];
     for (int j = 0; j < 3; ++j) {
@@ -444,7 +452,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
             else cudaMemsetAsync(dst, 0, H * 2, s);
         }
     }
-    cudaMemcpy(ds_bndvalid_dev, bv, 3, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(ds_bndvalid_dev, bv, 3, cudaMemcpyHostToDevice, s);
     basalt::core::Dspine2Inputs in{};
     in.slots = 1;
     in.anc_tok = ds_anc_tok_dev;
