@@ -45,6 +45,8 @@ int dispatch(Context& context) {
     auto& mtp_on = *context.mtp_on;
     auto& dflash2 = *context.dflash2;
     auto& df_on = *context.df_on;
+    auto& dspine2 = *context.dspine2;
+    auto& ds_on = *context.ds_on;
     auto& dmtp = *context.dmtp;
     auto& dm_on = *context.dm_on;
     auto& mtp_kv = *context.mtp_kv;
@@ -200,6 +202,8 @@ int dispatch(Context& context) {
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
             .df_on = df_on,
+            .dspine2 = dspine2,
+            .ds_on = ds_on,
             .window_arena_planned = window_arena_planned,
             .dmtp = dmtp,
             .dm_on = dm_on,

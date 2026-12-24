@@ -5,6 +5,7 @@
 #include "pool_floor_room.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -94,6 +95,8 @@ struct Context {
     const bool& mtp_on;
     basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
     const bool& df_on;
+    basalt::core::Dspine2Drafter& dspine2;   ///< the DSpine2 block drafter (ds_on)
+    const bool& ds_on;
     const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     basalt::core::DmtpDrafter& dmtp;   ///< the DMTP drafter: the MTP's T1 plus a block for T2..T7 (dm_on)
     const bool& dm_on;
