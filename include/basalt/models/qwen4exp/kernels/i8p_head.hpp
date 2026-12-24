@@ -31,6 +31,10 @@ void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const v
 /// same bits, at most 8 columns.
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,
                    float* y, void* stream);
+/// Column t scores its own list ids[t * n_rows + i] (a negative id reads row 0): y[t * n_rows + i] is that row of
+/// column t, the same bits as i8p_head_rows on that column alone. 1..8 columns.
+void i8p_head_rows_cols(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key,
+                        int ncols, float* y, void* stream);
 
 /// The two-stage head over 1..i8p_vhead_columns() columns.  `k` (device): the exact list's length, 1..kI8pKeepMax; 0
 /// scores every row exactly.  `scratch`: i8p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it

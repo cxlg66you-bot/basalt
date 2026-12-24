@@ -511,11 +511,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_cluster_select(im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6, s);
                 d2_clamp_ids(im.dyn_ids, 6 * 512, V, s);
                 if (im.head->i8p() != nullptr) {
-                    for (int r = 0; r < 6; ++r) {
-                        kernels::w8a8_quantize(im.act_f32 + (size_t) r * H, im.key, H, 1, s);
-                        kernels::i8p_head_rows(im.head->i8p(), H, V, im.dyn_ids + (size_t) r * 512, 512, im.key, 1,
-                                               im.dyn_logits + (size_t) r * 512, s);
-                    }
+                    // key already holds the 6 columns from the core score; each dyn list is its own 512 ids
+                    kernels::i8p_head_rows_cols(im.head->i8p(), H, V, im.dyn_ids, 512, im.key, 6, im.dyn_logits, s);
                 } else {
                     d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
                 }

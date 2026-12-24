@@ -494,6 +494,68 @@ void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, 
     check("i8p_head_rows");
 }
 
+// Column j scores ids[j * n_rows + i]: the 6 QSP dyn lists cannot share one id row, so each column loads its own
+// weight row. Same dp4a sum and epilogue as i8p_rows_kernel, so the logit bits match six ncols=1 calls.
+template <int NC>
+__global__ void __launch_bounds__(NT) i8p_rows_gather_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                           const int8_t* x, const float* xs, float* __restrict__ y,
+                                                           int n_rows, const int32_t* ids) {
+    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ float sa[kCols];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    i8p::Block cur[2];
+    pdl_wait();
+    load_x<NC>(x, sx);
+    if (tid < NC) sa[tid] = xs[tid];
+    __syncthreads();
+    const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
+    for (int i = row0; i < n_rows; i += stride) {
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int r = max(ids[(size_t) j * n_rows + i], 0);
+            load_row<true, false>(w + (size_t) r * i8p::kRowBytes, lane, cur);
+            uint32_t q[2][8];
+            i8p::codes(cur[0], q[0]);
+            i8p::codes(cur[1], q[1]);
+            int v = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
+            v = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
+            v = __reduce_add_sync(0xffffffffu, v);
+            if (lane == 0) y[(size_t) j * n_rows + i] = i8_value(v, sa[j], __ldg(sw + r));
+        }
+    }
+}
+
+template <int NC>
+void launch_gather(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, const int32_t* ids, cudaStream_t s) {
+    int screen = 0, grid = 0;
+    grids<NC>(screen, grid);
+    if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
+    const int per_block = (n_rows + grid - 1) / grid;
+    grid = (n_rows + per_block - 1) / per_block;
+    launch_pdl(i8p_rows_gather_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ids);
+}
+
+void i8p_head_rows_cols(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key,
+                        int ncols, float* y, void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && y,
+         "i8p_head_rows_cols", n_in, n_out, ncols);
+    const uint8_t* w = (const uint8_t*) planes;
+    const float* sw = row_scales(planes, n_out);
+    const Act x = act_of(x_key, n_in, ncols);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (ncols) {
+        case 1: launch_gather<1>(w, sw, x, y, n_rows, ids, s); break;
+        case 2: launch_gather<2>(w, sw, x, y, n_rows, ids, s); break;
+        case 3: launch_gather<3>(w, sw, x, y, n_rows, ids, s); break;
+        case 4: launch_gather<4>(w, sw, x, y, n_rows, ids, s); break;
+        case 5: launch_gather<5>(w, sw, x, y, n_rows, ids, s); break;
+        case 6: launch_gather<6>(w, sw, x, y, n_rows, ids, s); break;
+        case 7: launch_gather<7>(w, sw, x, y, n_rows, ids, s); break;
+        default: launch_gather<8>(w, sw, x, y, n_rows, ids, s); break;
+    }
+    check("i8p_head_rows_cols");
+}
+
 size_t i8p_vhead_scratch_bytes() { return sizeof(VScratch); }
 int i8p_vhead_columns() { return kCols; }
 
