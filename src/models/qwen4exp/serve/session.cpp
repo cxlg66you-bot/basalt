@@ -123,7 +123,8 @@ bool Session::skip_draft_for_series(int rows) const {
 
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
-    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    // DSpine2 drafts solo only (batch_spec stays false for it), so its window rides the solo branch.
+    if (e_.solo()) return e_.mtp_on || e_.df_on || e_.dspine2.on() ? e_.S : 1;
     return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
 }
 
