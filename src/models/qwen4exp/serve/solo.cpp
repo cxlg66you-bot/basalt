@@ -599,13 +599,14 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     dspine2.log_prof(commit_ms, sync_ms);
     int32_t out7[7] = {};
     cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
+    const float ds_conf = (float) basalt::core::exp_flag("ds_conf", 0.75);
     for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
-        // The window policy's chance is the acceptance of a draft already written; the tail's softmax share (pass1_conf16)
-        // read flat on prose distributions and pinned the window at 2 rows (dl ~1.7, ~90 tok/s) where the draft's real
-        // acceptance is 60-85%. A confident chance keeps the window at the block width; DraftCumAdapt still learns the
-        // request's own acceptance.
-        solo_conf_[j] = 1.0f;
+        // The window policy's chance: a flat calibrated value (--exp ds_conf) the length rule maps to the window this
+        // machine's verify cost per row and acceptance pay for. The tail's softmax share (pass1_conf16) read flat on
+        // prose and pinned the window at 2 rows; 1.0 opened it to the whole block (8 rows, 22% acceptance, 72 tok/s
+        // here). 0.75 lands in the Dflash2 0.64 bin, keeping three drafts (T=4).
+        solo_conf_[j] = ds_conf;
     }
     solo_n_ = steps;
     if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)
