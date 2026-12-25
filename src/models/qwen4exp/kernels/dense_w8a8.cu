@@ -56,6 +56,44 @@ __global__ void __launch_bounds__(256) w8a8_quantize_kernel(const float* x, int8
     }
 }
 
+// the same from BF16 rows: the widened BF16 values are the float rows w8a8_quantize would read, so the arithmetic
+// (amax, s = amax / 127, inv = 1 / s, rint clamped) is the float kernel's and the plane's bits are equal.
+__device__ __forceinline__ float bf16_as_f32(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+__global__ void __launch_bounds__(256) w8a8_quantize_bf16_kernel(const uint16_t* x, int8_t* xo, float* xs, int n_in,
+                                                                 int ncols) {
+    const int tok = (int) blockIdx.x;
+    pdl_launch_dependents();
+    pdl_wait();
+    if (tok >= ncols) return;
+    const uint16_t* xr = x + (size_t) tok * n_in;
+    __shared__ float red[8];
+    float amax = 0.0f;
+    for (int i = threadIdx.x * 4; i < n_in; i += 1024) {
+        const uint2 u = *reinterpret_cast<const uint2*>(xr + i);
+        const float a = bf16_as_f32((uint16_t) (u.x & 0xffffu)), b = bf16_as_f32((uint16_t) (u.x >> 16)),
+                    c = bf16_as_f32((uint16_t) (u.y & 0xffffu)), d = bf16_as_f32((uint16_t) (u.y >> 16));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    amax = red[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) amax = fmaxf(amax, red[i]);
+    const float s = amax / 127.0f, inv = s > 0.0f ? 1.0f / s : 0.0f;
+    if (threadIdx.x == 0) xs[tok] = s;
+    for (int i = threadIdx.x * 4; i < n_in; i += 1024) {
+        const uint2 u = *reinterpret_cast<const uint2*>(xr + i);
+        const int q0 = max(-127, min(127, __float2int_rn(bf16_as_f32((uint16_t) (u.x & 0xffffu)) * inv))),
+                  q1 = max(-127, min(127, __float2int_rn(bf16_as_f32((uint16_t) (u.x >> 16)) * inv))),
+                  q2 = max(-127, min(127, __float2int_rn(bf16_as_f32((uint16_t) (u.y & 0xffffu)) * inv))),
+                  q3 = max(-127, min(127, __float2int_rn(bf16_as_f32((uint16_t) (u.y >> 16)) * inv)));
+        *reinterpret_cast<uint32_t*>(xo + (size_t) tok * n_in + i) = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                                                                      ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+    }
+}
+
 // one plane a (device, activation buffer): a plane follows its buffer's stream order
 struct Plane {
     uint8_t* p = nullptr;
@@ -89,6 +127,16 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
     pl.n_in = n_in;
     pl.ncols = ncols;
     launch_pdl(w8a8_quantize_kernel, dim3((unsigned) ncols), dim3(256), (size_t) 0, s, x, (int8_t*) pl.p,
+               i8::plane_scales(pl.p, ncols, n_in), n_in, ncols);
+}
+
+void w8a8_quantize_bf16(const uint16_t* x, const void* key, int n_in, int ncols, void* stream) {
+    namespace i8 = basalt::prefill::i8;
+    const auto s = (cudaStream_t) stream;
+    Plane& pl = scratch_of(key);
+    pl.n_in = n_in;
+    pl.ncols = ncols;
+    launch_pdl(w8a8_quantize_bf16_kernel, dim3((unsigned) ncols), dim3(256), (size_t) 0, s, x, (int8_t*) pl.p,
                i8::plane_scales(pl.p, ncols, n_in), n_in, ncols);
 }
 

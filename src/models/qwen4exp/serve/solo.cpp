@@ -14,6 +14,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -449,6 +450,20 @@ void Engine::ds_ring_reset(cudaStream_t s) {
     else cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
 }
 
+// The draft confidence calibration curve: cand_pick's value is the softmax mass of the pick among the 1024 pass-1
+// candidates, but the window policy wants the chance the target accepts the draft at its depth.  On the 12 GB laptop's
+// Qwen4 pack a logistic fit over 245 tested drafts (127 windows, the x19 run) of
+//   P(accept | raw p, depth j) = sigmoid(a + b logit(p) + c j)
+// gives a = -0.6975, b = 0.5662, c = 0.0185: the raw softmax is heavily overconfident near 1 (p = 0.99 -> ~0.87,
+// p = 0.85 -> ~0.57, p = 0.5 -> ~0.33), and the depth term narrows deeper drafts a little.  --exp ds_conf_cal=0 keeps
+// the raw value (the pre-calibration behaviour).
+static float ds_conf_calib(float p, int depth) {
+    p = std::clamp(p, 0.005f, 0.995f);
+    const float lg = std::log(p / (1.0f - p));
+    const float z = -0.6975f + 0.5662f * lg + 0.0185f * (float) depth;
+    return 1.0f / (1.0f + std::exp(-z));
+}
+
 // the DSpine2 drafter: up to `n` proposals from the anchor (the tail steps the next window can carry), reading the
 // target's captured state
 Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
@@ -603,14 +618,16 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(conf7, ds_conf_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
     // The window policy's chance: each draft's own confidence from the tail's pick kernel (the softmax probability of
-    // the pick among the pass-1 candidates; for a drawn draft the draw's expected probability), so easy spans widen to
-    // T=5..8 and hard ones narrow, as MTP's per-token probabilities do. --exp ds_conf>0 pins a flat chance instead
-    // (0.75 lands in the Dflash2 0.64 bin, T=4); ds_conf_scale > 1 raises the confidences toward wider windows.
+    // the pick among the pass-1 candidates; for a drawn draft the draw's expected probability), mapped through the
+    // calibration curve so easy spans widen to T=5..8 and hard ones narrow, as MTP's per-token probabilities do.
+    // --exp ds_conf>0 pins a flat chance instead; ds_conf_scale scales after calibration; ds_conf_cal=0 keeps raw.
     const float ds_conf_flat = (float) basalt::core::exp_flag("ds_conf", 0.0);
     const float ds_conf_scale = (float) basalt::core::exp_flag("ds_conf_scale", 1.0);
+    static const bool ds_conf_cal = basalt::core::exp_flag("ds_conf_cal", 1.0) != 0.0;
     for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
-        const float c = conf7[j] > 0.0f ? conf7[j] * ds_conf_scale : 0.75f;
+        const float raw = conf7[j] > 0.0f ? conf7[j] : 0.75f;
+        const float c = (ds_conf_cal ? ds_conf_calib(raw, j) : raw) * ds_conf_scale;
         solo_conf_[j] = ds_conf_flat > 0.0f ? ds_conf_flat : std::clamp(c, 0.0f, 1.0f);
     }
     solo_n_ = steps;

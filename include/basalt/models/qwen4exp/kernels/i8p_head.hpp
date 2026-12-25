@@ -35,10 +35,21 @@ void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, 
 /// column t, the same bits as i8p_head_rows on that column alone. 1..8 columns.
 void i8p_head_rows_cols(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key,
                         int ncols, float* y, void* stream);
+/// One list shared by every column plus one list per column, in one launch (the QSP bridge's core and dynamic
+/// clusters): y_core[t * ld_core + i] and y_dyn[t * ld_dyn + i] hold the same bits as i8p_head_rows over core_ids and
+/// i8p_head_rows_cols over dyn_ids[t * n_dyn + i] from the same plane.
+void i8p_head_rows_core_dyn(const void* planes, int n_in, int n_out, const int32_t* core_ids, int n_core,
+                            const int32_t* dyn_ids, int n_dyn, const void* x_key, int ncols, float* y_core, int ld_core,
+                            float* y_dyn, int ld_dyn, void* stream);
+/// i8p_head_rows from BF16 rows ([ncols][n_in] uint16 pairs): the activation plane is rounded to the same bits as
+/// w8a8_quantize on the widened rows, inside the kernel (the tail's candidate rescore, no f32 copy or quantize launch).
+void i8p_head_rows_bf16(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const uint16_t* x_bf16,
+                        int ncols, float* y, void* stream);
 
-/// The two-stage head over 1..i8p_vhead_columns() columns.  `k` (device): the exact list's length, 1..kI8pKeepMax; 0
-/// scores every row exactly.  `scratch`: i8p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it
-/// zeroed).
+/// The two-stage head over 1..i8p_vhead_columns() columns.  `k` (device): the exact list's length, 1..kI8pKeepMax for
+/// the verify window's sampler (the kernel keeps up to kI8pVheadListMax, the drafter's pass-1 shortlist); 0 scores every
+/// row exactly.  `scratch`: i8p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
+/// The K largest entries of every column, their order and bits are the exact head's for any K <= the list's length.
 size_t i8p_vhead_scratch_bytes();
 int i8p_vhead_columns();
 void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, const int* k,
@@ -46,7 +57,8 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
 /// Screened two-stage head over the first `n_rows` rows of an `n_out`-row plane (`y[t * ld_y + r]`).
 void i8p_vhead_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
                      int ld_y, const int* k, void* scratch, void* stream);
-/// The widest exact list the two-stage head keeps.
+/// The widest exact list the two-stage head's sampler use keeps (the verify window), and the widest it keeps at all.
 constexpr int kI8pKeepMax = 64;
+constexpr int kI8pVheadListMax = 1024;
 
 }  // namespace basalt::kernels

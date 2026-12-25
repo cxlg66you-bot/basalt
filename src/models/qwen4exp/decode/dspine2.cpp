@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/dspine2.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -57,6 +58,8 @@ struct Dspine2Drafter::Impl {
     uint16_t *gu_g = nullptr, *gu_u = nullptr, *sw = nullptr, *swd = nullptr, *mn = nullptr;
     float *act_f32 = nullptr, *out_f32 = nullptr, *gu_g_f32 = nullptr, *gu_u_f32 = nullptr;
     uint16_t* act_w = nullptr;   ///< the SwiGLU epilogue's bf16 rows (the next product's activation; wgemm::act_bytes(kFf))
+    uint8_t* vhead_scratch = nullptr;   ///< i8p_vhead_scratch_bytes(): the pass-1 screened head's histogram
+    int32_t* vhead_keep = nullptr;      ///< [1] the pass-1 shortlist length (kPass1Keep)
     kernels::wgemm::Workspace ws{};   ///< the window products' split-K scratch (sized at bind over the calls the draft makes)
     void* xq = nullptr;
     void* key = nullptr;
@@ -148,10 +151,15 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         std::vector<int32_t> ids32(dspine2::kQspCoreK);
         for (int i = 0; i < dspine2::kQspCoreK; ++i) ids32[i] = (int32_t) ids[i];
         cudaMemcpy(im->core_ids32, ids32.data(), (size_t) dspine2::kQspCoreK * 4, cudaMemcpyHostToDevice);
-        float* tmp = (float*) alloc((size_t) dspine2::kQspCoreK * H * 4);
+        // gather emb_core in chunks: the f32 staging row buffer is 16 MiB, not the whole 64 MiB table
+        constexpr int64_t kChunk = 2048;
+        float* tmp = (float*) alloc((size_t) kChunk * H * 4);
         if (tmp == nullptr) return false;
-        emb->gather_dev(im->core_ids32, dspine2::kQspCoreK, tmp, nullptr);
-        kernels::d2_to_bf16(tmp, im->emb_core, (int64_t) dspine2::kQspCoreK * H, nullptr);
+        for (int64_t r0 = 0; r0 < dspine2::kQspCoreK; r0 += kChunk) {
+            const int64_t n = std::min<int64_t>(kChunk, dspine2::kQspCoreK - r0);
+            emb->gather_dev(im->core_ids32 + r0, n, tmp, nullptr);
+            kernels::d2_to_bf16(tmp, im->emb_core + (size_t) r0 * H, n * H, nullptr);
+        }
         cudaDeviceSynchronize();
         cudaFree(tmp);
         im->allocs.back() = nullptr;   // freed; keep the slot harmlessly (cudaFree(nullptr) is a no-op)
@@ -172,17 +180,23 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         im->qsp_alibi = (float*) alloc(8 * 7 * 7 * 4);
         im->tail_alibi = (float*) alloc(16 * 7 * 7 * 4);
         if (!im->qsp_alibi || !im->tail_alibi) return false;
+        im->vhead_scratch = (uint8_t*) alloc(kernels::i8p_vhead_scratch_bytes());
+        im->vhead_keep = (int32_t*) alloc(4);
+        if (!im->vhead_scratch || !im->vhead_keep) return false;
+        cudaMemset(im->vhead_scratch, 0, kernels::i8p_vhead_scratch_bytes());
+        const int32_t vkeep = dspine2::kPass1Keep;
+        cudaMemcpy(im->vhead_keep, &vkeep, 4, cudaMemcpyHostToDevice);
         kernels::d2_alibi_table(im->qsp_alibi, 8, 7);
         kernels::d2_alibi_table(im->tail_alibi, 16, 7);
     }
-    // scratch (one sequence = 7 rows; e_rows removed via fused gather_weighted_add)
+    // scratch (one sequence = 7 rows; e_rows removed via fused gather_weighted_add). The layout is measured first (base
+    // null) so the allocation is its exact size (16.6 MiB instead of the former fixed 32 MiB).
     const int V = (int) n_vocab;
-    uint8_t* sc = (uint8_t*) alloc(32ull << 20);
-    if (sc == nullptr) return false;
+    auto layout = [&](uint8_t* base) -> size_t {
     size_t off = 0;
     auto take = [&](size_t bytes) -> void* {
         off = (off + 255) & ~(size_t) 255;
-        void* p = sc + off;
+        void* p = base != nullptr ? base + off : nullptr;
         off += bytes;
         return p;
     };
@@ -300,13 +314,19 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     im->xq = take(xq_bytes);
     im->key = take(256);
     im->act_w = (uint16_t*) take(kernels::wgemm::act_bytes(dspine2::kFf));
-    if (off > (32ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
+    return off;
+    };
+    const size_t scratch_bytes = layout(nullptr);
+    uint8_t* sc = (uint8_t*) alloc(scratch_bytes);
+    if (sc == nullptr) return false;
+    layout(sc);
     // the window products' split-K workspace: the most any call the draft makes needs (its shapes alone plan it)
     {
         size_t need_p = 0, need_t = 0;
-        auto need = [&](int nm, int64_t K, std::initializer_list<int64_t> rows, kernels::wgemm::Epilogue epi) {
+        auto need = [&](int nm, int64_t K, std::initializer_list<int64_t> rows, kernels::wgemm::Epilogue epi,
+                        kernels::wgemm::Format fmt = kernels::wgemm::Format::Nvfp4) {
             kernels::wgemm::Call c;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.fmt = fmt;
             c.K = K;
             c.n = nm;
             c.epi = epi;
@@ -324,6 +344,8 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         const auto SB = kernels::wgemm::Epilogue::StoreBf16;
         const auto SW = kernels::wgemm::Epilogue::SwiGLU;
         const int64_t FF = dspine2::kFf;
+        need(1, 384, {H}, SB, kernels::wgemm::Format::Bf16);   // read_up, innov_up (bf16 matrices, k = 384)
+        need(1, 128, {H}, SB, kernels::wgemm::Format::Bf16);   // gate_up (bf16 matrix, k = 128)
         need(1, H, {512}, SB);                          // attn_conv_proj, mlp_conv_proj
         need(3, H, {8192, 512, 512}, SB);               // layer 0 q/k/v
         need(1, H, {8192}, SB);                         // layers 1..4 q
@@ -374,13 +396,20 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     const float eps = c_.eps;
     const uint16_t* w = nullptr;
     (void) w;
-    auto gemm_bf16 = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
-        const float one = 1.0f, zero = 0.0f;
-        cublasSetStream(im.blas, s);
-        const cublasStatus_t st = cublasGemmEx(im.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &one, wt, CUDA_R_16BF, k,
-                                               x, CUDA_R_16BF, k, &zero, y, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F,
-                                               CUBLAS_GEMM_DEFAULT);
-        return st == CUBLAS_STATUS_SUCCESS;
+    // BF16 matrices (the checkpoint's gate_up / read_up / innov_up keep k = 128 / 384): the window product kernel, no
+    // cuBLAS handle round trip
+    auto gemm_bw = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Bf16;
+        c.K = k;
+        c.n = 1;
+        c.epi = kernels::wgemm::Epilogue::StoreBf16;
+        c.m[0].w = (const uint8_t*) wt;
+        c.m[0].rows = n;
+        c.m[0].y16 = y;
+        c.m[0].ld_y = n;
+        kernels::wgemm::gemm(c, x, rows, im.ws, s);
+        return true;
     };
     auto gemm_i8_multi = [&](const uint16_t* x, int rows, int k, const kernels::I8RowMat* mats, uint16_t* const* outs,
                              int nm) -> bool {
@@ -412,11 +441,12 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         kernels::wgemm::gemm(c, x, rows, im.ws, s);
         return true;
     };
-    auto gemm = [&](const uint16_t* x, const dspine2::Nvfp4Mat& wt, uint16_t* y, int rows, int k, int n) -> bool {
+    auto gemm = [&](const uint16_t* x, const dspine2::Nvfp4Mat& wt, uint16_t* y, int rows, int k, int n,
+                    kernels::wgemm::Epilogue epi = kernels::wgemm::Epilogue::StoreBf16) -> bool {
         const dspine2::Nvfp4Mat* wm[1] = {&wt};
         const int64_t no[1] = {n};
         uint16_t* ys[1] = {y};
-        return nv_call(x, rows, k, 1, wm, no, ys, kernels::wgemm::Epilogue::StoreBf16, nullptr);
+        return nv_call(x, rows, k, 1, wm, no, ys, epi, nullptr);
     };
     auto gemm2 = [&](const uint16_t* x, const dspine2::Nvfp4Mat& w0, uint16_t* y0, int n0, const dspine2::Nvfp4Mat& w1, uint16_t* y1,
                      int n1, int rows, int k) -> bool {
@@ -571,7 +601,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_slat(im.stats, L.gate_s_down, L.gate_s_down_bias, im.slat, 7, s);
                 ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
                 d2_lat_g(im.hd, im.slat, im.latg, 7 * 128, s);
-                ok = ok && gemm_bf16(im.latg, L.gate_up, im.dyng, 7, 128, H);
+                ok = ok && gemm_bw(im.latg, L.gate_up, im.dyng, 7, 128, H);
             }
             // o_adapt: ao += linear(silu(linear(ao, down)), up)
             ok = ok && gemm(im.ao, L.qsa_o_adapt_down, im.adapt_tmp, 7, H, 256);
@@ -594,25 +624,21 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_rmsnorm_snd6(im.h, hp.read_norm, im.hq_n, H, eps, s);
                 ok = ok && gemm2(im.hq_n, hp.read_gate, im.rg, 384, hp.read_down, im.rd, 384, 6, H);
                 d2_swiglu_bf16(im.rg, im.rd, im.vact, 6 * 384, s);
-                ok = ok && gemm_bf16(im.vact, hp.read_up, im.rup, 6, 384, H);
+                ok = ok && gemm_bw(im.vact, hp.read_up, im.rup, 6, 384, H);
                 d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
                 d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
-                if (im.head->i8p() != nullptr) {
-                    d2_to_f32(im.hq, im.act_f32, (int64_t) 6 * H, s);
-                    kernels::w8a8_quantize(im.act_f32, im.key, H, 6, s);
-                    kernels::i8p_head_rows(im.head->i8p(), H, V, im.core_ids32, 8192, im.key, 6, im.core_logits, s);
-                } else {
-                    ok = ok && head_logits(im.hq, 6, im.logits_full);
-                    d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
-                }
+                // the router's cluster ids first, then one head launch for the core list and the six dynamic lists
                 ok = ok && gemm(im.hq, hp.cluster_router, im.crl, 6, H, 1024);
                 d2_top2(im.crl, im.top2, 6, s);
                 d2_cluster_select(im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6, s);
                 d2_clamp_ids(im.dyn_ids, 6 * 512, V, s);
                 if (im.head->i8p() != nullptr) {
-                    // key already holds the 6 columns from the core score; each dyn list is its own 512 ids
-                    kernels::i8p_head_rows_cols(im.head->i8p(), H, V, im.dyn_ids, 512, im.key, 6, im.dyn_logits, s);
+                    kernels::w8a8_quantize_bf16(im.hq, im.key, H, 6, s);
+                    kernels::i8p_head_rows_core_dyn(im.head->i8p(), H, V, im.core_ids32, 8192, im.dyn_ids, 512, im.key, 6,
+                                                    im.core_logits, 8192, im.dyn_logits, 512, s);
                 } else {
+                    ok = ok && head_logits(im.hq, 6, im.logits_full);
+                    d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
                     d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
                 }
                 d2_mask_neg_inf(im.dyn_logits, im.dyn_nov, 6 * 512, s);
@@ -643,8 +669,17 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
         }
         if (!ok) break;
-        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7)
-        head_logits(im.hn, steps, im.logits7);
+        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7). The screened head reads
+        //    the 6-bit planes for every row (a quarter fewer bytes), scores exactly only the rows whose upper edge
+        //    reaches the 1024-candidate threshold (`i8p_vhead` keeps the exact top-K for any K up to 1024), and the
+        //    tail rescores the shortlist exactly anyway.
+        static const bool pass1_screen = basalt::core::exp_flag("ds_pass1_screen", 1.0) != 0.0;
+        if (im.head->i8p() != nullptr && pass1_screen) {
+            kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
+            kernels::i8p_vhead(im.head->i8p(), H, V, im.key, steps, im.logits7, im.vhead_keep, im.vhead_scratch, s);
+        } else {
+            head_logits(im.hn, steps, im.logits7);
+        }
         mark(20);
         d2_topk_vocab(im.logits7, im.cand, steps, V, dspine2::kPass1Keep, s);
         mark(21);
@@ -652,10 +687,13 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         for (int step = 0; step < steps && ok; ++step) {
             if (step == 0) cudaMemcpyAsync(im.cur_tok, atok, 4, cudaMemcpyDeviceToDevice, s);
             native_embed()->gather_dev(im.cur_tok, 1, im.e_f32, s);
-            d2_to_bf16(im.e_f32, im.e_bf, H, s);
             if (im.head->i8p() != nullptr) {
-                d2_i8p_row_dev(im.head->i8p(), V, im.cur_tok, im.wrow, s);
+                // the embedding row, the head row (i8p planes) and the norms/innovation cat in one kernel
+                d2_tail_prep_i8p(im.e_f32, im.head->i8p(), V, im.cur_tok, im.e_in7 + (size_t) step * H,
+                                 im.u + step * 512, wts_.tail_embed_norm, wts_.tail_lm_norm, wts_.innov_norm,
+                                 wts_.spine_norm, im.cat, im.ewmax, im.innov, 1, H, eps, s);
             } else {
+                d2_to_bf16(im.e_f32, im.e_bf, H, s);
                 cudaStreamSynchronize(s);
                 int32_t tid = 0;
                 cudaMemcpy(&tid, im.cur_tok, 4, cudaMemcpyDeviceToHost);
@@ -664,13 +702,14 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 kernels::iq_dequant_f32(im.head->type(),
                                         (const uint8_t*) im.head->weights() + (size_t) tid * im.head->row_bytes(), H,
                                         im.wrow, s);
+                d2_cat_norm_prep(im.e_bf, im.wrow, im.e_in7 + (size_t) step * H, im.u + step * 512,
+                                 wts_.tail_embed_norm, wts_.tail_lm_norm, wts_.innov_norm, wts_.spine_norm, im.cat,
+                                 im.ewmax, im.innov, 1, H, eps, s);
             }
-            d2_cat_norm_prep(im.e_bf, im.wrow, im.e_in7 + (size_t) step * H, im.u + step * 512, wts_.tail_embed_norm,
-                             wts_.tail_lm_norm, wts_.innov_norm, wts_.spine_norm, im.cat, im.ewmax, im.innov, 1, H, eps,
-                             s);
-            ok = ok && gemm(im.innov, wts_.innov_down, im.vact, 1, H + 512, 384);
-            d2_silu_bf16(im.vact, im.vact, 384, s);
-            ok = ok && gemm_bf16(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
+            // innovation: down with the bf16+SiLU epilogue, then the bf16 up projection through the window kernel
+            ok = ok && gemm(im.innov, wts_.innov_down, im.vact, 1, H + 512, 384,
+                            kernels::wgemm::Epilogue::SiluBf16);
+            ok = ok && gemm_bw(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
             d2_tail_finish(im.hn + (size_t) step * H, im.in_delta, wts_.tail_h_norm, im.m_out, im.hn_t, im.cat, 1, H,
                            eps, s);
             // tail SwiGLU + down projection: cat -> (gate, up) SwiGLU into packed bf16 -> down (bf16)
@@ -685,13 +724,12 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
             d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
-            d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);
-            d2_to_bf16(im.xrow_f32, im.xrow_bf, H, s);
+            d2_add_bf16(im.m_out, im.pfx_delta, im.xrow_bf, H, s);
             const int K1 = dspine2::kPass1Keep;
             if (im.head->i8p() != nullptr) {
-                d2_to_f32(im.xrow_bf, im.act_f32, H, s);
-                kernels::w8a8_quantize(im.act_f32, im.key, H, 1, s);
-                kernels::i8p_head_rows(im.head->i8p(), H, V, im.cand + step * K1, K1, im.key, 1, im.logits1, s);
+                // rescore the shortlist straight from the BF16 row: the activation plane and the gathered head rows
+                // in one kernel (the same bits as to_f32 + w8a8_quantize + i8p_head_rows)
+                kernels::i8p_head_rows_bf16(im.head->i8p(), H, V, im.cand + step * K1, K1, im.xrow_bf, 1, im.logits1, s);
                 // the pick kernel reads the draw params from device memory, so a captured graph replays it per draft
                 if (in.sample != nullptr)
                     d2_cand_pick(im.logits1, im.cand + step * K1, im.cur_tok, K1, in.sample, step, s);

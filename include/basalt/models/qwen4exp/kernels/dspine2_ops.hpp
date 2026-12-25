@@ -159,6 +159,13 @@ void d2_cand_pick(const float* scores, const int32_t* ids, int32_t* out, int K, 
 void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, const float* u, const uint16_t* en_w,
                       const uint16_t* lm_w, const uint16_t* in_w, const uint16_t* sp_w, uint16_t* cat, float* ew_max,
                       uint16_t* innov_cat, int M, int D, float eps, void* stream);
+// The tail prep with the i8p head's row dequant folded in: e_f32 is the gathered embedding row (f32, rounded to bf16
+// where the former path stored it), the head row comes from row_ptr (clamped, as d2_i8p_row_dev); the outputs equal
+// d2_to_bf16 + d2_i8p_row_dev + d2_cat_norm_prep on those rows. D is 2048.
+void d2_tail_prep_i8p(const float* e_f32, const void* planes, int64_t n_out, const int32_t* row_ptr, const uint16_t* eh,
+                      const float* u, const uint16_t* en_w, const uint16_t* lm_w, const uint16_t* in_w,
+                      const uint16_t* sp_w, uint16_t* cat, float* ew_max, uint16_t* innov_cat, int M, int D, float eps,
+                      void* stream);
 void d2_tail_finish(const uint16_t* hs, const uint16_t* in_delta, const uint16_t* h_norm_w, uint16_t* m_out,
                     uint16_t* hn, uint16_t* cat, int M, int D, float eps, void* stream);
 // m_out (a) += b; norm_out = rmsnorm(m_out, nw)  (a and sum_out may be the same buffer)

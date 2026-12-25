@@ -64,6 +64,9 @@ void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, co
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
 /// buffer the W8A8 head names: i8p_head.hpp reads that plane).
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
+/// The same plane from BF16 rows (x [ncols][n_in] uint16 pairs): the bits w8a8_quantize gives the widened rows, without
+/// the f32 copy or its conversion launch (the drafter's bridge and pass-1 reads).
+void w8a8_quantize_bf16(const uint16_t* x, const void* key, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 /// The plane w8a8_quantize last rounded for `key` (codes [ncols][n_in], then the column scales); it must hold ncols

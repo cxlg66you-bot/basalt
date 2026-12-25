@@ -349,7 +349,7 @@ struct PlanPack {
     uint64_t dflash2_book = 0, dflash2_all = 0;
     bool dspine2 = false;   // the DSpine2 block drafter runs (--drafter dspine2)
     core::Dspine2Config dsc;
-    uint64_t dspine2_all = 0;
+    uint64_t dspine2_packed = 0, dspine2_all = 0;
     core::ModelGeometry draft;   // the MTP drafter's, where the block drafter does not run
     bool has_mtp = false;
     uint64_t mtp_layer = 0;
@@ -446,6 +446,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     k.dspine2 = !k.srcs.dspine2.empty() && o.drafter == "dspine2" && (!o.spec_given || o.spec >= 2);
     if (k.dspine2) {
         if (!core::Dspine2Config::from_meta(meta, g, k.srcs.dspine2.bytes, k.dsc, err)) return refuse(err);
+        k.dspine2_packed = core::Dspine2Drafter::packed_bytes(k.dsc);
         k.dspine2_all = core::Dspine2Drafter::plan_bytes(k.dsc, g, sessions, window_rows(o), k.srcs.dspine2.bytes, head);
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2 &&
@@ -572,10 +573,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.workspace += k.dflash2_all - srcs.dflash2.bytes;
         p.host.pinned += 2 * k.dflash2_book;
     }
-    // the DSpine2 block drafter when --drafter dspine2: its section is the weights, the rest the block's scratch
+    // the DSpine2 block drafter when --drafter dspine2: the BF16 section is converted at load to the packed NVFP4/raw
+    // tables (packed_bytes), the rest is the draft scratch and the bind allocations
     if (k.dspine2) {
-        c.weights += core::cuda_malloc_bytes(k.srcs.dspine2.bytes);
-        c.workspace += k.dspine2_all - k.srcs.dspine2.bytes;
+        c.weights += core::cuda_malloc_bytes(k.dspine2_packed);
+        c.workspace += k.dspine2_all - k.dspine2_packed;
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor

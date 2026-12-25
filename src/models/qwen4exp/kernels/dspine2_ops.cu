@@ -648,6 +648,83 @@ __global__ void clsm_gate_add_k(uint16_t* ao, const uint16_t* go, const uint16_t
     ao[i] = f2bf(bf2f(ao[i]) + bf2f(gated));
 }
 
+// The same prep with the i8p head row dequantized in-kernel (i8p::Block layout), matching the separate kernels' bits.
+__global__ void tail_prep_i8p_k(const float* __restrict__ e_f32, const uint8_t* __restrict__ planes, int64_t n_out,
+                                const int32_t* __restrict__ row_ptr, const uint16_t* __restrict__ eh,
+                                const float* __restrict__ u, const uint16_t* __restrict__ en_w,
+                                const uint16_t* __restrict__ lm_w, const uint16_t* __restrict__ in_w,
+                                const uint16_t* __restrict__ sp_w, uint16_t* __restrict__ cat,
+                                float* __restrict__ ew_max, uint16_t* __restrict__ innov_cat, int D, float eps) {
+    __shared__ float red[8];
+    __shared__ int8_t sc[i8p::kBlocks * 32];
+    const int m = blockIdx.x;
+    const float* ef = e_f32 + (int64_t) m * D;
+    const uint16_t* ehrow = eh + (int64_t) m * D;
+    const float* urow = u + (int64_t) m * 512;
+    int r = row_ptr ? *row_ptr : 0;
+    if (r < 0) r = 0;
+    if (r >= n_out) r = (int) (n_out - 1);
+    for (int b = threadIdx.x; b < i8p::kBlocks; b += blockDim.x) {
+        const uint8_t* rp = planes + (size_t) r * i8p::kRowBytes;
+        i8p::Block blk;
+        blk.nib = *reinterpret_cast<const uint4*>(rp + i8p::nib_at(b));
+        blk.top = *reinterpret_cast<const uint2*>(rp + i8p::top_at(b));
+        blk.low = *reinterpret_cast<const uint2*>(rp + i8p::low_at(b));
+        uint32_t q[8];
+        i8p::codes(blk, q);
+        for (int t = 0; t < 32; ++t) sc[b * 32 + t] = (int8_t) ((q[t >> 2] >> ((t & 3) * 8)) & 0xff);
+    }
+    const float sw = ((const float*) (planes + (size_t) n_out * i8p::kRowBytes))[r];
+    __syncthreads();
+    float ev[16], wv[16];
+    float esq = 0.0f, wsq = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        ev[n] = bf2f(f2bf(ef[d]));
+        wv[n] = (float) sc[d] * sw;
+        esq += ev[n] * ev[n];
+        wsq += wv[n] * wv[n];
+        ++n;
+    }
+    esq = block_sum(esq, red) / (float) D;
+    wsq = block_sum(wsq, red) / (float) D;
+    const float einv = rsqrtf(esq + eps), winv = rsqrtf(wsq + eps);
+    float emax = 0.0f;
+    uint16_t* cr = cat + (int64_t) m * 3 * D;
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) {
+        const uint16_t en = f2bf(ev[n] * einv * bf2f(en_w[d]));
+        const uint16_t wn = f2bf(wv[n] * winv * bf2f(lm_w[d]));
+        cr[D + d] = en;
+        cr[2 * D + d] = wn;
+        emax = fmaxf(emax, fmaxf(fabsf(bf2f(en)), fabsf(bf2f(wn))));
+    }
+    if (threadIdx.x == 0) ew_max[m] = emax;
+    float dsq = 0.0f;
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        ev[n] = bf2f(f2bf(bf2f(f2bf(ef[d])) - bf2f(ehrow[d])));
+        dsq += ev[n] * ev[n];
+        ++n;
+    }
+    dsq = block_sum(dsq, red) / (float) D;
+    const float dinv = rsqrtf(dsq + eps);
+    float usq = 0.0f;
+    for (int ds = threadIdx.x; ds < 512; ds += blockDim.x) {
+        const float ub = bf2f(f2bf(urow[ds]));
+        usq += ub * ub;
+    }
+    usq = block_sum(usq, red) / 512.0f;
+    const float uinv = rsqrtf(usq + eps);
+    uint16_t* ir = innov_cat + (int64_t) m * (D + 512);
+    n = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x, ++n) ir[d] = f2bf(ev[n] * dinv * bf2f(in_w[d]));
+    for (int ds = threadIdx.x; ds < 512; ds += blockDim.x) {
+        const float ub = bf2f(f2bf(urow[ds]));
+        ir[D + ds] = f2bf(ub * uinv * bf2f(sp_w[ds]));
+    }
+}
+
 // ---- tail ----
 __global__ void cat_norm_prep_k(const uint16_t* e, const float* w, const uint16_t* eh, const float* u,
                                 const uint16_t* en_w, const uint16_t* lm_w, const uint16_t* in_w, const uint16_t* sp_w,
@@ -944,6 +1021,7 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         __syncthreads();
         if (p->conf != nullptr) {   // the argmax's softmax probability among the K candidates (its draft confidence)
             const float mx = red[0];
+            __syncthreads();   // every warp has read mx before warp 0 writes its sum into red[0]
             float sg = (tid < K) ? expf(scores[tid] - mx) : 0.0f;
             for (int o = 16; o > 0; o >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, o);
             if ((tid & 31) == 0) red[tid >> 5] = sg;
@@ -1446,6 +1524,13 @@ void d2_cat_norm_prep(const uint16_t* e, const float* w, const uint16_t* eh, con
                       uint16_t* innov_cat, int M, int D, float eps, void* stream) {
     cat_norm_prep_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(e, w, eh, u, en_w, lm_w, in_w, sp_w, cat, ew_max,
                                                                          innov_cat, D, eps);
+}
+void d2_tail_prep_i8p(const float* e_f32, const void* planes, int64_t n_out, const int32_t* row_ptr, const uint16_t* eh,
+                      const float* u, const uint16_t* en_w, const uint16_t* lm_w, const uint16_t* in_w,
+                      const uint16_t* sp_w, uint16_t* cat, float* ew_max, uint16_t* innov_cat, int M, int D, float eps,
+                      void* stream) {
+    tail_prep_i8p_k<<<(unsigned) M, kThreads, 0, (cudaStream_t) stream>>>(
+        e_f32, (const uint8_t*) planes, n_out, row_ptr, eh, u, en_w, lm_w, in_w, sp_w, cat, ew_max, innov_cat, D, eps);
 }
 void d2_tail_finish(const uint16_t* hs, const uint16_t* in_delta, const uint16_t* h_norm_w, uint16_t* m_out,
                     uint16_t* hn, uint16_t* cat, int M, int D, float eps, void* stream) {

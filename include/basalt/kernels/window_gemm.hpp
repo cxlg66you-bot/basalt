@@ -66,6 +66,7 @@ enum class Epilogue {
     AddBf16,   // y16 = bf16(float(y16) + scale * W x): a BF16 residual, the add in fp32, rounded once
     SwiGLU,    // two matrices of the same rows (gate, up): m[0].y = silu(s_g gate x) * (s_u up x)
     StoreBf16, // y16 = bf16(scale * W x): the product rounded once into BF16 rows (no conversion launch follows)
+    SiluBf16,  // y16 = bf16(silu(bf16(scale * W x))): StoreBf16 then the 1-value SiLU (the tail's innovation input)
 };
 
 constexpr int kMaxMatrices = 3;

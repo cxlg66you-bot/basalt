@@ -51,6 +51,9 @@ inline constexpr int kPass1Topk = 1024, kAuxRank = 512, kCtxRank = 512;
 /// free to rescore (the tail reads two weight rows per candidate: 1024 costs ~0.05 ms over 128 and keeps the reference's
 /// own 1024-candidate coverage, which the block-row hidden's top-128 alone does not reach).
 inline constexpr int kPass1Keep = kPass1Topk;
+/// The draft scratch's planned bytes (decode/dspine2.cpp bind's take() layout: the seven-row buffers, the full-vocab
+/// logits [7][V] f32, [6][V] f32 and [V] f32, the candidate list and the wgemm activation rows).
+inline constexpr uint64_t kDraftScratchBytes = 17380352;
 
 /// 16-way softmax mass of the argmax among `k` candidate logits (the greedy pick's draft confidence).
 inline float pass1_conf16(const float* scores, int k) {
@@ -274,8 +277,12 @@ public:
     Dspine2Drafter(const Dspine2Drafter&) = delete;
     Dspine2Drafter& operator=(const Dspine2Drafter&) = delete;
 
+    /// The device bytes the section's packed weights take: every converted projection as NVFP4 planes, the BF16/int8/
+    /// F32 tables as the checkpoint stores them (the load's `packed` image, not the raw BF16 section).
+    static uint64_t packed_bytes(const Dspine2Config& c);
     /// The bytes `load` places on the device for `sessions` sessions and windows of up to `window_rows` rows (the
-    /// section's weights, the scratch, the rings) and the head's binding (`bind_bytes` is counted separately).
+    /// packed weights, the runtime scratch, the bind allocations and the bind-time gather buffer) and the head's
+    /// binding (`bind_bytes` is counted separately).
     static uint64_t plan_bytes(const Dspine2Config& c, const ModelGeometry& g, int sessions, int window_rows,
                                uint64_t section_bytes, uint64_t head_bytes);
     /// The device bytes `bind` allocates after a `load` of this config, for a head of this form and `n_vocab` rows.

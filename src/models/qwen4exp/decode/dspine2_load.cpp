@@ -628,16 +628,106 @@ void resolve_weights(const PackedOffsets& p, uint8_t* w, Weights& t) {
 
 }  // namespace
 
+// The packed image early in the load: the same items pack_weights pushes, each starting on a 256-byte boundary.
+uint64_t Dspine2Drafter::packed_bytes(const Dspine2Config& c) {
+    using namespace dspine2;
+    (void) c;
+    uint64_t off = 0;
+    auto raw = [&](uint64_t bytes) { off = ((off + 255) & ~(uint64_t) 255) + bytes; };
+    auto nv = [&](int64_t rows, int64_t K) { raw((uint64_t) (rows * K / 64 * 36 + 4)); };
+    auto i8 = [&](int64_t rows, int64_t K) { raw((uint64_t) rows * K + (uint64_t) rows * 4); };
+    const int64_t H = kHidden, FF = kFf;
+    raw(H * 2);                  // norm.weight
+    raw(H * 2);                  // context_norm.weight
+    nv(H, H * 6);                // context_proj
+    raw(5 * 6 * 4);              // layer_fusion_weights
+    nv(kAuxRank, H * kLayers);   // aux_fusion.down
+    nv(H, kAuxRank);             // aux_fusion.up
+    for (int i = 0; i < kLayers; ++i) raw(H * 2);
+    nv(6 * kCtxRank, 2 * H);     // slot_init.down
+    raw(H * 2); raw(H * 2); raw(6 * H * 2);   // slot_init enorm / hnorm / slot_embed
+    for (int j = 0; j < 6; ++j) nv(H, kCtxRank);   // slot_init.up transposed
+    nv(H, 2 * H);                // mtp_slot0.eh_proj
+    raw(H * 2); raw(H * 2); raw(H * 2);   // mtp_slot0 enorm / hnorm / gate
+    nv(H, H); nv(H, FF); nv(H, FF);       // tail down / up / gate
+    raw(H * 2); raw(H * 2); raw(H * 2);   // tail embed / h / lm norms
+    nv(H, H); nv(H, H); nv(H, H); nv(H, H);   // tail pfx k / q / v / o
+    raw(H * 2);                  // tail pfx_norm
+    raw(kQspCoreK * 8);          // core_ids
+    raw((uint64_t) kQspClusters * kQspCap * 4);   // cluster_token_ids
+    raw((uint64_t) kQspClusters * kQspCap);       // cluster_is_novel
+    raw(4 * kQspSpine * 4);      // gate_biases
+    raw(3 * kQspSpine * 4);      // rec_gate_biases
+    raw(4 * 4); raw(4 * 4); raw(4 * 4); raw(4 * 4);   // raw_inv_temp, read_res/steer/write scales
+    nv(kQspTranslator, 5 * kQspSpine);   // innov_down
+    raw(H * 2);                  // innov_norm
+    raw((uint64_t) H * kQspTranslator * 2);   // innov_up
+    raw((uint64_t) kQspSpine * 2);            // spine_norm
+    for (int l = 0; l < kLayers; ++l) {
+        raw(H * 2); raw(H * 2);   // in / post norm
+        nv(FF, H); nv(FF, H); nv(H, FF);   // mlp gate / up / down
+        raw(4 * H * 2);           // attn_conv base_kernel [2][2][H]
+        nv(512, H);               // attn_conv kernel_projection
+        raw(4 * H * 2);           // mlp_conv base_kernel
+        nv(512, H);               // mlp_conv kernel_projection
+        raw(H * 2);               // ctx_inject_gate
+        nv(H, H);                 // ctx_inject_proj
+        nv(8192, H); nv(512, H); nv(512, H); nv(H, kHeads * kHeadDim);   // qsa q / k / v / o
+        raw(256 * 2); raw(256 * 2);   // q_norm / k_norm
+        nv(kHeadDim, H); nv(H, kHeadDim);   // o_adapt down / up
+        raw(16 * 256 * 2);        // q_scale [16][256] bf16
+        raw(16 * 4);              // sink_logits [16] f32
+        if (l >= 2) {
+            raw(H * 4);           // clsm_gate base_scale [H] f32
+            raw((uint64_t) H * 128 * 2);   // gate_up [H][128] bf16
+            nv(128, H);           // gate_h_down
+            raw(128 * 4);         // s_down bias [128] f32
+            raw((uint64_t) 128 * 32 * 4);   // s_down [128][32] f32
+            raw(H * 4 * 2);       // conv_q [H][4] bf16
+            nv(2 * H, H);         // in_proj_z
+            raw(128 * 2);         // gdn norm [128] bf16
+            nv(H, 2 * H);         // gdn out_proj
+            nv(H, H);             // gdn q_proj
+        }
+        if (l >= 3) {
+            raw(32 * 4);          // A_log [32] f32
+            raw(3 * H * 4 * 2);   // conv_kv [3H][4] bf16
+            raw(32 * 4);          // dt_bias [32] f32
+            i8(64, H);            // gdn_ab (in_proj_a || in_proj_b int8 rows)
+            nv(H, H);             // gdn k_proj
+            nv(2 * H, H);         // gdn v_proj
+        }
+    }
+    for (int h = 0; h < 4; ++h) {
+        raw(H * 2);               // read_norm
+        nv(kQspTranslator, H); nv(kQspTranslator, H);   // read_gate / read_down
+        raw((uint64_t) H * kQspTranslator * 2);         // read_up
+        nv(kQspClusters, H);      // cluster_router
+        nv(2560, H);              // w_ena
+        nv(1536, H);              // w_hna
+        raw(H * 2); raw(H * 2);   // emb_norm / state_norm
+        nv(H, 2 * kQspSpine);     // steer_out_proj
+        nv(H, kQspSpine);         // write_proj
+    }
+    return off;
+}
+
 uint64_t Dspine2Drafter::plan_bytes(const Dspine2Config& c, const ModelGeometry& g, int sessions, int window_rows,
                                     uint64_t section_bytes, uint64_t head_bytes) {
-    (void) c;
     (void) g;
     (void) sessions;
     (void) window_rows;
+    (void) section_bytes;
     (void) head_bytes;
-    // Quantized kNativeI8Row weights (~section/2 + ~30 MiB kept/concatenated), emb_core (32 MiB) + transient
-    // emb_core gather buffer (64 MiB), and the 32 MiB draft scratch.
-    return (section_bytes / 2) + (192ull << 20);
+    // The section is converted at load to packed NVFP4/raw tables (packed_bytes: 342.4 MiB, not the raw BF16 section's
+    // 1161 MiB).  Beside them bind holds: emb_core [8192][2048] bf16 (32 MiB), the draft scratch (16.6 MiB), the small
+    // tables and the pass-1 screen scratch (<0.1 MiB), the split-K workspace (capped at 8 MiB here; the plan's shapes
+    // need ~3 MiB), and the bind-time gather buffer (2048 rows of f32, 16 MiB, freed once emb_core is packed).
+    constexpr uint64_t kSmallBytes = 20480 + 60 + 32768 + 1568 + 3136 + 32804 + 4;
+    constexpr uint64_t kGatherBytes = (uint64_t) 2048 * dspine2::kHidden * 4;
+    constexpr uint64_t kWorkspaceBytes = 8ull << 20;
+    return packed_bytes(c) + (uint64_t) dspine2::kQspCoreK * dspine2::kHidden * 2 + dspine2::kDraftScratchBytes +
+           kSmallBytes + kGatherBytes + kWorkspaceBytes;
 }
 
 uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,

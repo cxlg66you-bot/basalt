@@ -595,6 +595,13 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                                 a.y16[mat][cg * ld + r] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
                                 continue;
                             }
+                            if (epi == (int) Epilogue::SiluBf16) {
+                                // the same bits as StoreBf16 then d2_silu_bf16: bf16 product, widened, silu, bf16
+                                const float vb = __bfloat162float(__float2bfloat16_rn(v));
+                                const float sv = vb * (1.0f / (1.0f + expf(-vb)));
+                                a.y16[mat][cg * ld + r] = __bfloat16_as_ushort(__float2bfloat16_rn(sv));
+                                continue;
+                            }
                             if (epi == (int) Epilogue::AddBf16) {
                                 uint16_t* d16 = a.y16[mat] + cg * ld + r;
                                 // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
@@ -614,6 +621,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 write(a.epi);
             } else if (a.epi == (int) Epilogue::StoreBf16) {
                 write((int) Epilogue::StoreBf16);
+            } else if (a.epi == (int) Epilogue::SiluBf16) {
+                write((int) Epilogue::SiluBf16);
             } else if (a.epi == (int) Epilogue::AddBf16) {
                 write((int) Epilogue::AddBf16);
             } else if (a.epi == (int) Epilogue::Add) {
