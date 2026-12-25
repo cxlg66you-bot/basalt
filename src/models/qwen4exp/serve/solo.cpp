@@ -537,6 +537,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     sp.q_p = ds_q_p_dev;
     sp.q_n = basalt::kernels::kQn;
     sp.conf = ds_conf_dev;
+    sp.out = ds_out_dev;   // the picked rows land here from the pick kernel (one slot: out_tok is this [7] buffer)
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
     in.steps = steps;

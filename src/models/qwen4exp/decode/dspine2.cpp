@@ -113,7 +113,12 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     const NativeEmbed* emb = native_embed();
     if (emb == nullptr) { err = "dspine2: the target's embedding is not the native table"; return false; }
     if (impl_ != nullptr) return true;
-    emb->map_full_device();   // the bridge's dynamic gathers and the tail's token rows read VRAM, not the PCIe table
+    // The embedding table stays in its mapped host memory (the first 8192 rows' VRAM copy is read for low ids): the
+    // bridge's dynamic gather reads only rows whose mass passes p_min and the tail takes one row a step, while the
+    // 515 MiB whole-table copy cost the expert cache ~289 slots.  --exp ds_embed_full=1 restores the copy (and
+    // bind_bytes reserves its bytes again).
+    static const bool embed_full = basalt::core::exp_flag("ds_embed_full", 0.0) > 0.0;
+    if (embed_full) emb->map_full_device();
     Impl* im = new Impl();
     impl_ = im;
     im->head = head;
@@ -554,7 +559,9 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm3(im.hn_conv, L.qsa_q_proj, im.q_raw, 8192, L.qsa_k_proj, im.k_raw, 512,
                                  L.qsa_v_proj, im.v_raw, 512, 7, H);
             } else {
-                d2_steer_add(im.hn_conv, im.qsteer, im.hq_in, im.hkv_in, (int64_t) 7 * H, s);
+                // the steer projection's scale is applied inside steer_add (the bf16 rounding of the separate scale
+                // kernel kept: qsteer holds the unscaled projection)
+                d2_steer_add(im.hn_conv, im.qsteer, im.hq_in, im.hkv_in, (int64_t) 7 * H, im.sscale[li - 1], s);
                 ok = ok && gemm(im.hq_in, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
                      gemm2(im.hkv_in, L.qsa_k_proj, im.k_raw, 512, L.qsa_v_proj, im.v_raw, 512, 7, H);
             }
@@ -624,8 +631,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm2(im.hq_n, hp.read_gate, im.rg, 384, hp.read_down, im.rd, 384, 6, H);
                 d2_swiglu_bf16(im.rg, im.rd, im.vact, 6 * 384, s);
                 ok = ok && gemm_bw(im.vact, hp.read_up, im.rup, 6, 384, H);
-                d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
-                d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
+                d2_scale_add_bf16(im.hq_n, im.rup, im.rscale[li], im.hq, 6 * H, s);
                 // the router's cluster ids first (top2 + the two clusters + clamp in one launch), then one head launch
                 // for the core list and the six dynamic lists
                 ok = ok && gemm(im.hq, hp.cluster_router, im.crl, 6, H, 1024);
@@ -646,9 +652,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 mark(3 + li * 2);
                 native_embed()->gather_weighted_add(im.dyn_ids, im.p_dyn, 6, 512, im.e_pred, 1.0e-5f, s);
                 mark(12 + li * 2);
-                cudaMemcpyAsync(im.e_in7, im.ea, H * 2, cudaMemcpyDeviceToDevice, s);
-                cudaMemcpyAsync(im.e_in7 + H, im.e_pred, 6 * H * 2, cudaMemcpyDeviceToDevice, s);
-                d2_rmsnorm_bf16(im.e_in7, hp.emb_norm, im.en7, 7, H, eps, s);
+                d2_rmsnorm_e7(im.ea, im.e_pred, hp.emb_norm, im.e_in7, im.en7, eps, s);
                 ok = ok && gemm(im.en7, hp.w_ena, im.en_all, 7, H, 2560);
                 d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, s);
                 ok = ok && gemm(im.hn7, hp.w_hna, im.hn_all, 7, H, 1536);
@@ -660,7 +664,6 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 d2_qsp_writeback(im.h, im.wproj, im.ctx_delta + (li + 1) * H, vp, wts_.layers[li + 1].in_norm, im.h,
                                  im.hn, 1, H, im.wscale[li], eps, s);
                 ok = ok && gemm(im.steer_in, hp.steer_out_proj, im.qsteer, 7, 1024, H);
-                d2_scale_bf16(im.qsteer, im.sscale[li], 7 * H, s);
                 mark(13 + li * 2);
             } else {
                 d2_conv2_finish(im.mo, im.ak, L.mlp_conv_base, im.h, nullptr, wts_.norm, im.h, im.hn, 1, H, eps, 0, 1, s);
@@ -668,12 +671,15 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
         }
         if (!ok) break;
-        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7). The screened head
-        //    (i8p_vhead with keep up to 1024, `--exp ds_pass1_screen=1`) is exact but was measured slower than the
-        //    plain head at this K (1.5 ms against 0.87 ms: the 1024-candidate threshold lists too many rows for the
-        //    exact pass), so the exact head is the default.
-        static const bool pass1_screen = basalt::core::exp_flag("ds_pass1_screen", 0.0) != 0.0;
-        if (im.head->i8p() != nullptr && pass1_screen) {
+        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7).
+        //    ds_pass1_screen=2 (default): the 6-bit screen's midpoint logits alone (3/4 of the head's bytes, no exact
+        //    pass), top-1024 shortlist the tail rescores exactly; =1: the screened two-stage head with the exact pass
+        //    (1.5 ms at this K: the threshold lists too many rows); =0: the exact full-vocab head (0.87 ms).
+        static const int pass1_mode = (int) basalt::core::exp_flag("ds_pass1_screen", 2.0);
+        if (im.head->i8p() != nullptr && pass1_mode == 2) {
+            kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
+            kernels::i8p_screen_scores(im.head->i8p(), H, V, im.key, steps, im.logits7, V, s);
+        } else if (im.head->i8p() != nullptr && pass1_mode == 1) {
             kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
             kernels::i8p_vhead(im.head->i8p(), H, V, im.key, steps, im.logits7, im.vhead_keep, im.vhead_scratch, s);
         } else {
@@ -723,12 +729,12 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
             d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
-            d2_add_bf16(im.m_out, im.pfx_delta, im.xrow_bf, H, s);
             const int K1 = dspine2::kPass1Keep;
             if (im.head->i8p() != nullptr) {
-                // rescore the shortlist straight from the BF16 row: the activation plane and the gathered head rows
-                // in one kernel (the same bits as to_f32 + w8a8_quantize + i8p_head_rows)
-                kernels::i8p_head_rows_bf16(im.head->i8p(), H, V, im.cand + step * K1, K1, im.xrow_bf, 1, im.logits1, s);
+                // the tail's m_out + pfx_delta add, the BF16 quantize and the candidate rows in one kernel (the same
+                // bits as d2_add_bf16 into xrow_bf then i8p_head_rows_bf16)
+                kernels::i8p_head_rows_add_bf16(im.head->i8p(), H, V, im.cand + step * K1, K1, im.m_out, im.pfx_delta, 1,
+                                                im.logits1, s);
                 // the pick kernel reads the draw params from device memory, so a captured graph replays it per draft
                 if (in.sample != nullptr)
                     d2_cand_pick(im.logits1, im.cand + step * K1, im.cur_tok, K1, in.sample, step, s);
@@ -738,10 +744,14 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                     cudaMemcpyAsync(in.cand_scores + (size_t) i * 7 * K1 + (size_t) step * K1, im.logits1,
                                     (size_t) K1 * 4, cudaMemcpyDeviceToDevice, s);
             } else {
+                d2_add_bf16(im.m_out, im.pfx_delta, im.xrow_bf, H, s);
                 head_logits(im.xrow_bf, 1, im.logits1);
                 d2_cand_argmax(im.logits1, im.cand + step * K1, im.cur_tok, 1, K1, V, K1, s);
             }
-            cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
+            // the sample params' `out` receives each step's pick for a lone slot (the model's out_tok is [7] for it);
+            // other calls copy the pick after the step
+            if (in.sample == nullptr || in.slots != 1)
+                cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
         }
     }
     if (ok && prof) {

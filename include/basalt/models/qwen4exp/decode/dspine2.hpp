@@ -264,7 +264,8 @@ struct Dspine2Inputs {
     const uint16_t* gdn_bnd[3] = {};        ///< per drafter layer 2..4: [slots][3][2048] bf16 target GDN inputs
     const uint8_t* gdn_bnd_valid = nullptr; ///< [slots][3]
     // The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes
-    // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax.
+    // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax. For a lone slot the params' `out` may
+    // name out_tok, so the pick kernel stores each step's token there directly (no per-step copy node).
     const basalt::kernels::Dspine2SampleParams* sample = nullptr;
     float* cand_scores = nullptr;  ///< [slots][7][kPass1Keep] the tail's dense candidate logits, for draft confidence
     int steps = dspine2::kProposals;  ///< tail steps (= proposal tokens) to run, 1..7; the window asks for as many as it can verify

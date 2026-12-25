@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/dspine2.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -736,10 +737,13 @@ uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& voc
     (void) vocab;
     (void) sessions;
     (void) head;
-    // bind's own allocations come out of plan_bytes' fixed part; plus the full Q8_0 copy of the target embedding table
-    // that map_full_device places in VRAM (the bridge mixes 512 dynamic rows a sender a hop, read over PCIe otherwise).
+    // The target's embedding stays in its mapped host table by default (map_full_device is not called); bind's own
+    // allocations come out of plan_bytes' fixed part.  --exp ds_embed_full=1 copies the whole table to VRAM (the
+    // drafter's bridge and tail read it there), and its bytes are charged here: cache sizing takes them from the
+    // expert cache.  The copy is the full Q8_0 table (row = n_embd bytes + two-byte scale per 32).
+    if (!(basalt::core::exp_flag("ds_embed_full", 0.0) > 0.0) || n_embd <= 0 || n_vocab <= 0) return 0;
     const uint64_t row = (uint64_t) n_embd + (uint64_t) (n_embd / 32) * 2;
-    return n_embd > 0 && n_vocab > 0 ? row * (uint64_t) n_vocab : 0;
+    return row * (uint64_t) n_vocab;
 }
 
 bool Dspine2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g,

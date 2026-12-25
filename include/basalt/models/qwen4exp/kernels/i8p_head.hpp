@@ -45,6 +45,15 @@ void i8p_head_rows_core_dyn(const void* planes, int n_in, int n_out, const int32
 /// w8a8_quantize on the widened rows, inside the kernel (the tail's candidate rescore, no f32 copy or quantize launch).
 void i8p_head_rows_bf16(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const uint16_t* x_bf16,
                         int ncols, float* y, void* stream);
+/// i8p_head_rows_bf16 on the BF16 sum bf16(a + b) ([ncols][n_in] each): the tail's add and candidate rescore in one
+/// launch, the same bits as d2_add_bf16 into a bf16 row then i8p_head_rows_bf16.
+void i8p_head_rows_add_bf16(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows,
+                            const uint16_t* a_bf16, const uint16_t* b_bf16, int ncols, float* y, void* stream);
+/// The screened head's approximate logits alone (no exact pass): y[t * ld + i] is the midpoint of column t's lower
+/// and upper edge at row i (the 6-bit planes read as i8p_vhead's screen reads them), a shortlist the tail rescores
+/// exactly.  One pass over 3/4 of the head's weight bytes.
+void i8p_screen_scores(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, int ld,
+                       void* stream);
 
 /// The two-stage head over 1..i8p_vhead_columns() columns.  `k` (device): the exact list's length, 1..kI8pKeepMax for
 /// the verify window's sampler (the kernel keeps up to kI8pVheadListMax, the drafter's pass-1 shortlist); 0 scores every

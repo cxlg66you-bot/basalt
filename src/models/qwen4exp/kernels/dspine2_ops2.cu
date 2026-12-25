@@ -51,11 +51,13 @@ __global__ void rmsnorm_snd6_k(const uint16_t* h, const uint16_t* w, uint16_t* o
     for (int d = threadIdx.x; d < D; d += blockDim.x)
         out[(int64_t) row * D + d] = f2bf(bf2f(xr[d]) * inv * bf2f(w[d]));
 }
-__global__ void steer_add_k(const uint16_t* hn, const uint16_t* st, uint16_t* hq, uint16_t* hkv, int64_t n) {
+__global__ void steer_add_k(const uint16_t* hn, const uint16_t* st, uint16_t* hq, uint16_t* hkv, int64_t n,
+                            float qscale) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float a = bf2f(hn[i]);
         if (st) {
-            const float s = bf2f(st[i]);
+            // the steer projection's output scale applied here (the bf16 rounding the separate scale kernel made)
+            const float s = bf2f(f2bf(bf2f(st[i]) * qscale));
             hq[i] = f2bf(a + s);
             hkv[i] = f2bf(a + 0.5f * s);
         } else {
@@ -200,8 +202,9 @@ void d2_ctx5(const uint16_t* base_ctx, const uint16_t* taps6, const uint16_t* pr
 void d2_rmsnorm_snd6(const uint16_t* h, const uint16_t* norm_w, uint16_t* out, int D, float eps, void* stream) {
     rmsnorm_snd6_k<<<6, 256, 0, (cudaStream_t) stream>>>(h, norm_w, out, D, eps);
 }
-void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n, void* stream) {
-    steer_add_k<<<256, 256, 0, (cudaStream_t) stream>>>(hn_conv, steer, hq, hkv, n);
+void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n, float qscale,
+                  void* stream) {
+    steer_add_k<<<256, 256, 0, (cudaStream_t) stream>>>(hn_conv, steer, hq, hkv, n, qscale);
 }
 void d2_top2(const uint16_t* logits, int32_t* out, int64_t rows, void* stream) {
     top2_k<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(logits, out);

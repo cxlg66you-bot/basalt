@@ -14,7 +14,8 @@ inline constexpr int kQn = 64;
 // argmax, true samples at temp/top_k/top_p from a uniform seeded by (seed, step). q_ids/q_p (device [7][q_n], null
 // to skip) receive the kept candidates and their law when drawn; the same law the pick came from. conf (device [7],
 // null to skip) receives each step's draft confidence: the softmax probability of the pick among the K candidates
-// (greedy), or the draw's expected probability sum_r q(r) p(r) (drawn), both in [0, 1].
+// (greedy), or the draw's expected probability sum_r q(r) p(r) (drawn), both in [0, 1]. out (device [7], null to skip)
+// receives each step's picked token id (the single-slot draft writes its output rows here, no copy node per step).
 struct Dspine2SampleParams {
     int drawn = 0;
     float temp = 0.0f;
@@ -25,6 +26,7 @@ struct Dspine2SampleParams {
     float* q_p = nullptr;
     int q_n = 0;
     float* conf = nullptr;
+    int32_t* out = nullptr;
 };
 
 // ---- conversions and element-wise rows ----
@@ -35,12 +37,18 @@ void d2_i64_to_i32(const int64_t* x, int32_t* y, int64_t n, void* stream);
 void d2_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t* out, int64_t n, void* stream);
 void d2_add_to_f32(const uint16_t* a, const uint16_t* b, float* out, int64_t n, void* stream);
 void d2_scale_bf16(uint16_t* y, float scale, int64_t n, void* stream);
+// out = bf16(a + bf16(scale * b)): d2_scale_bf16 on b then d2_add_bf16 into out, in one launch
+void d2_scale_add_bf16(const uint16_t* a, const uint16_t* b, float scale, uint16_t* out, int64_t n, void* stream);
 void d2_scale_rows_bf16(uint16_t* y, const uint16_t* gate, int64_t rows, int D, void* stream);
 void d2_silu_bf16(const uint16_t* x, uint16_t* out, int64_t n, void* stream);
 void d2_swiglu_bf16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t n, void* stream);
 
 // ---- row RMSNorm (w bf16 [D], out bf16 [rows][D]) ----
 void d2_rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int64_t rows, int D, float eps, void* stream);
+// The QSP hop's 7 embedding rows: row 0 = ea, rows 1..6 = e_pred [6][2048]; out (e_in7) and norm out (en7) written
+// together, the norm the one d2_rmsnorm_bf16 gives the concatenated rows (D = 2048).
+void d2_rmsnorm_e7(const uint16_t* ea, const uint16_t* e_pred, const uint16_t* w, uint16_t* out, uint16_t* norm_out,
+                   float eps, void* stream);
 // The five aux taps: out[m][t] = valid[m] ? rmsnorm(aux[m][t], w5[t]) : 0; w5 is [5][D] contiguous device.
 void d2_aux_norm5(const uint16_t* aux, const uint16_t* w5, const uint8_t* valid, uint16_t* out, int M, int D, float eps,
                   void* stream);
@@ -187,7 +195,8 @@ void d2_taps6(const uint16_t* aux_prev, const uint16_t* h_prev, const uint8_t* v
               void* stream);
 void d2_ctx5(const uint16_t* base_ctx, const uint16_t* taps6, const uint16_t* probs, uint16_t* out, int D, void* stream);
 void d2_rmsnorm_snd6(const uint16_t* h, const uint16_t* norm_w, uint16_t* out, int D, float eps, void* stream);
-void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n,
+// hq = bf16(hn_conv + bf16(qscale * steer)), hkv = bf16(hn_conv + 0.5 * that)  (qscale 1: steer unscaled)
+void d2_steer_add(const uint16_t* hn_conv, const uint16_t* steer, uint16_t* hq, uint16_t* hkv, int64_t n, float qscale,
                   void* stream);
 void d2_top2(const uint16_t* logits, int32_t* out, int64_t rows, void* stream);
 void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,

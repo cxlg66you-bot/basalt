@@ -584,9 +584,31 @@ __global__ void __launch_bounds__(NT) i8p_rows_core_dyn_kernel(const uint8_t* __
 
 // i8p_head_rows from BF16 rows: the codes and scale are rounded in the kernel to the bits w8a8_quantize gives the
 // widened rows (s = amax / 127, inv = 1 / s, rint clamped), into the same shared layout load_x produces.
-template <int NC>
+__device__ __forceinline__ uint16_t bf_round_bits(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+template <bool ADD>
+__device__ __forceinline__ float bf16_pair(uint16_t ha, uint16_t hb) {
+    const float a = __uint_as_float((uint32_t) ha << 16);
+    if constexpr (!ADD) return a;
+    // the same rounding as dspine2_ops.cu's add_bf16_k: bf2f(a) + bf2f(b) rounded once to bf16
+    return __uint_as_float((uint32_t) bf_round_bits(a + __uint_as_float((uint32_t) hb << 16)) << 16);
+}
+template <bool ADD>
+__device__ __forceinline__ float4 bf16_load4(const uint16_t* p, const uint16_t* q, int i) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p + i);
+    uint2 v = make_uint2(0u, 0u);
+    if constexpr (ADD) v = *reinterpret_cast<const uint2*>(q + i);
+    return make_float4(bf16_pair<ADD>((uint16_t) (u.x & 0xffffu), (uint16_t) (v.x & 0xffffu)),
+                       bf16_pair<ADD>((uint16_t) (u.x >> 16), (uint16_t) (v.x >> 16)),
+                       bf16_pair<ADD>((uint16_t) (u.y & 0xffffu), (uint16_t) (v.y & 0xffffu)),
+                       bf16_pair<ADD>((uint16_t) (u.y >> 16), (uint16_t) (v.y >> 16)));
+}
+template <int NC, bool ADD>
 __global__ void __launch_bounds__(NT) i8p_rows_bf16_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
-                                                           const uint16_t* __restrict__ x, int n_rows,
+                                                           const uint16_t* __restrict__ x,
+                                                           const uint16_t* __restrict__ x2, int n_rows,
                                                            const int32_t* __restrict__ ids, float* __restrict__ y) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
     __shared__ float sa[kCols];
@@ -596,14 +618,12 @@ __global__ void __launch_bounds__(NT) i8p_rows_bf16_kernel(const uint8_t* __rest
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
         const uint16_t* xr = x + (size_t) j * i8p::kIn;
+        const uint16_t* xr2 = nullptr;
+        if constexpr (ADD) xr2 = x2 + (size_t) j * i8p::kIn;
         float amax = 0.0f;
         for (int i = tid * 4; i < i8p::kIn; i += 256 * 4) {
-            const uint2 u = *reinterpret_cast<const uint2*>(xr + i);
-            const float a = __uint_as_float((uint32_t) (u.x & 0xffffu) << 16),
-                        b = __uint_as_float((uint32_t) (u.x >> 16) << 16),
-                        c = __uint_as_float((uint32_t) (u.y & 0xffffu) << 16),
-                        d = __uint_as_float((uint32_t) (u.y >> 16) << 16);
-            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
+            const float4 v = bf16_load4<ADD>(xr, xr2, i);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -615,11 +635,11 @@ __global__ void __launch_bounds__(NT) i8p_rows_bf16_kernel(const uint8_t* __rest
         const float s = amax / 127.0f, inv = s > 0.0f ? 1.0f / s : 0.0f;
         if (tid == 0) sa[j] = s;
         for (int i = tid * 4; i < i8p::kIn; i += 256 * 4) {
-            const uint2 u = *reinterpret_cast<const uint2*>(xr + i);
-            const int q0 = max(-127, min(127, __float2int_rn(__uint_as_float((uint32_t) (u.x & 0xffffu) << 16) * inv))),
-                      q1 = max(-127, min(127, __float2int_rn(__uint_as_float((uint32_t) (u.x >> 16) << 16) * inv))),
-                      q2 = max(-127, min(127, __float2int_rn(__uint_as_float((uint32_t) (u.y & 0xffffu) << 16) * inv))),
-                      q3 = max(-127, min(127, __float2int_rn(__uint_as_float((uint32_t) (u.y >> 16) << 16) * inv)));
+            const float4 v = bf16_load4<ADD>(xr, xr2, i);
+            const int q0 = max(-127, min(127, __float2int_rn(v.x * inv))),
+                      q1 = max(-127, min(127, __float2int_rn(v.y * inv))),
+                      q2 = max(-127, min(127, __float2int_rn(v.z * inv))),
+                      q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
             const int b = i >> 5, h = (i >> 4) & 1, o = i & 15;
             int8_t* q = reinterpret_cast<int8_t*>(&sx[j][h][b]);
             q[o] = (int8_t) q0;
@@ -647,6 +667,69 @@ __global__ void __launch_bounds__(NT) i8p_rows_bf16_kernel(const uint8_t* __rest
     }
 }
 
+// The screened head's approximate logits alone: the screen's 6-bit dot with the midpoint of its lower and upper edge,
+// no histogram, threshold or exact pass.  The same rows/columns and per-column offsets as i8p_screen_kernel.
+template <int NC>
+__global__ void __launch_bounds__(NT) i8p_screen_scores_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                               const int8_t* x, const float* xs, float* __restrict__ y,
+                                                               int n_out, int ld) {
+    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ int off[kCols][2];
+    __shared__ float sa[kCols];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
+    i8p::Block cur[2], nxt[2];
+    if (row0 < n_out) load_row<false, true>(w + (size_t) row0 * i8p::kRowBytes, lane, cur);   // constant weights
+    pdl_wait();
+    load_x<NC>(x, sx);
+    if (tid < NC) sa[tid] = xs[tid];
+    __syncthreads();
+    for (int j = warp; j < NC; j += WPB) {
+        int sum = 0, sabs = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int4 v = sx[j][h][lane + 32 * i];
+                const int vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sum = __dp4a(vv[c], 0x01010101, sum);
+                    sabs = __dp4a((int) __vabs4((unsigned) vv[c]), 0x01010101, sabs);
+                }
+            }
+        sum = __reduce_add_sync(0xffffffffu, sum);
+        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        if (lane == 0) {
+            off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
+            off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
+        }
+    }
+    __syncthreads();
+    const float mid = lane < NC ? 0.5f * (float) (off[lane][0] + off[lane][1]) : 0.0f;
+    const float sal = lane < NC ? sa[lane] : 0.0f;
+    for (int row = row0; row < n_out; row += stride) {
+        if (row + stride < n_out) load_row<false, true>(w + (size_t) (row + stride) * i8p::kRowBytes, lane, nxt);
+        uint32_t h[2][8];
+        i8p::hi6(cur[0], h[0]);
+        i8p::hi6(cur[1], h[1]);
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            int v = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
+            v = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
+            v = __reduce_add_sync(0xffffffffu, v);
+            if (lane == j) c = v;
+        }
+        if (lane < NC) {
+            const float swr = __ldg(sw + row);
+            y[(size_t) lane * ld + row] = __fmul_rn(__fmul_rn((float) (4 * c) + mid, sal), swr);
+        }
+        cur[0] = nxt[0];
+        cur[1] = nxt[1];
+    }
+}
+
 template <int NC>
 void launch_core_dyn(const uint8_t* w, const float* sw, Act x, float* yc, int ld_core, const int32_t* core_ids,
                      int n_core, float* yd, int ld_dyn, const int32_t* dyn_ids, int n_dyn, cudaStream_t s) {
@@ -659,15 +742,25 @@ void launch_core_dyn(const uint8_t* w, const float* sw, Act x, float* yc, int ld
                core_ids, n_core, yd, ld_dyn, dyn_ids, n_dyn);
 }
 
-template <int NC>
-void launch_rows_bf16(const uint8_t* w, const float* sw, const uint16_t* x, int n_rows, const int32_t* ids, float* y,
-                      cudaStream_t s) {
+template <int NC, bool ADD>
+void launch_rows_bf16(const uint8_t* w, const float* sw, const uint16_t* x, const uint16_t* x2, int n_rows,
+                      const int32_t* ids, float* y, cudaStream_t s) {
     int screen = 0, grid = 0;
     grids<NC>(screen, grid);
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
     grid = (n_rows + per_block - 1) / per_block;
-    launch_pdl(i8p_rows_bf16_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x, n_rows, ids, y);
+    launch_pdl(i8p_rows_bf16_kernel<NC, ADD>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x, x2, n_rows, ids, y);
+}
+
+template <int NC>
+void launch_screen_scores(const uint8_t* w, const float* sw, Act x, float* y, int n_out, int ld, cudaStream_t s) {
+    int screen = 0, grid = 0;
+    grids<NC>(screen, grid);
+    int g = screen > 0 ? screen : 64;
+    if ((long long) g * WPB > n_out) g = (n_out + WPB - 1) / WPB;
+    if (g < 1) g = 1;
+    launch_pdl(i8p_screen_scores_kernel<NC>, dim3((unsigned) g), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_out, ld);
 }
 
 void i8p_head_rows_cols(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key,
@@ -722,16 +815,58 @@ void i8p_head_rows_bf16(const void* planes, int n_in, int n_out, const int32_t* 
     const float* sw = row_scales(planes, n_out);
     const cudaStream_t s = (cudaStream_t) stream;
     switch (ncols) {
-        case 1: launch_rows_bf16<1>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 2: launch_rows_bf16<2>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 3: launch_rows_bf16<3>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 4: launch_rows_bf16<4>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 5: launch_rows_bf16<5>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 6: launch_rows_bf16<6>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        case 7: launch_rows_bf16<7>(w, sw, x_bf16, n_rows, ids, y, s); break;
-        default: launch_rows_bf16<8>(w, sw, x_bf16, n_rows, ids, y, s); break;
+        case 1: launch_rows_bf16<1, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 2: launch_rows_bf16<2, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 3: launch_rows_bf16<3, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 4: launch_rows_bf16<4, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 5: launch_rows_bf16<5, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 6: launch_rows_bf16<6, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        case 7: launch_rows_bf16<7, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
+        default: launch_rows_bf16<8, false>(w, sw, x_bf16, nullptr, n_rows, ids, y, s); break;
     }
     check("i8p_head_rows_bf16");
+}
+
+void i8p_head_rows_add_bf16(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows,
+                            const uint16_t* a_bf16, const uint16_t* b_bf16, int ncols, float* y, void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && a_bf16 &&
+             b_bf16 && y,
+         "i8p_head_rows_add_bf16", n_in, n_rows, ncols);
+    const uint8_t* w = (const uint8_t*) planes;
+    const float* sw = row_scales(planes, n_out);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (ncols) {
+        case 1: launch_rows_bf16<1, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 2: launch_rows_bf16<2, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 3: launch_rows_bf16<3, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 4: launch_rows_bf16<4, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 5: launch_rows_bf16<5, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 6: launch_rows_bf16<6, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        case 7: launch_rows_bf16<7, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+        default: launch_rows_bf16<8, true>(w, sw, a_bf16, b_bf16, n_rows, ids, y, s); break;
+    }
+    check("i8p_head_rows_add_bf16");
+}
+
+void i8p_screen_scores(const void* planes, int n_in, int n_out, const void* x_key, int ncols, float* y, int ld,
+                       void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && ncols >= 1 && ncols <= kCols && planes && y && ld >= n_out,
+         "i8p_screen_scores", n_in, n_out, ncols);
+    const uint8_t* w = (const uint8_t*) planes;
+    const float* sw = row_scales(planes, n_out);
+    const Act x = act_of(x_key, n_in, ncols);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (ncols) {
+        case 1: launch_screen_scores<1>(w, sw, x, y, n_out, ld, s); break;
+        case 2: launch_screen_scores<2>(w, sw, x, y, n_out, ld, s); break;
+        case 3: launch_screen_scores<3>(w, sw, x, y, n_out, ld, s); break;
+        case 4: launch_screen_scores<4>(w, sw, x, y, n_out, ld, s); break;
+        case 5: launch_screen_scores<5>(w, sw, x, y, n_out, ld, s); break;
+        case 6: launch_screen_scores<6>(w, sw, x, y, n_out, ld, s); break;
+        case 7: launch_screen_scores<7>(w, sw, x, y, n_out, ld, s); break;
+        default: launch_screen_scores<8>(w, sw, x, y, n_out, ld, s); break;
+    }
+    check("i8p_screen_scores");
 }
 
 size_t i8p_vhead_scratch_bytes() { return sizeof(VScratch); }

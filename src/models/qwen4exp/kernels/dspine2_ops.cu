@@ -1018,6 +1018,7 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
             for (int i = 1; i < 32; ++i)
                 if (red[i] > b || (red[i] == b && red_i[i] < bt)) { b = red[i]; bt = red_i[i]; }
             out[0] = ids[bt];
+            if (p->out != nullptr) p->out[step] = out[0];
             red[0] = b;
         }
         __syncthreads();
@@ -1128,6 +1129,7 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
             }
         }
         out[0] = ids[picked];
+        if (p->out != nullptr) p->out[step] = out[0];
         if (p->q_ids != nullptr && p->q_p != nullptr && p->q_n > 0) {
             int32_t* qids = p->q_ids + (size_t) step * p->q_n;
             float* qprob = p->q_p + (size_t) step * p->q_n;
@@ -1155,6 +1157,39 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
             for (int i = 0; i < (keep + 31) / 32; ++i) w += red[i];
             p->conf[step] = s_kmass > 0.0f ? w / s_kmass : 0.0f;
         }
+    }
+}
+
+__global__ void scale_add_bf16_k(const uint16_t* a, const uint16_t* b, float scale, uint16_t* out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const uint16_t sb = f2bf(bf2f(b[i]) * scale);
+        out[i] = f2bf(bf2f(a[i]) + bf2f(sb));
+    }
+}
+// The QSP hop's 7 embedding rows normalized at once: rows 0..6 are [ea, e_pred[0..5]]; e_out is the concatenated
+// rows and n_out their rmsnorm (the bits of d2_rmsnorm_bf16 on the concatenation).
+__global__ void rmsnorm_e7_k(const uint16_t* __restrict__ ea, const uint16_t* __restrict__ e_pred,
+                             const uint16_t* __restrict__ w, uint16_t* __restrict__ e_out, uint16_t* __restrict__ n_out,
+                             float eps) {
+    __shared__ float red[8];
+    const int row = blockIdx.x;
+    const uint16_t* xr = row == 0 ? ea : e_pred + (int64_t) (row - 1) * 2048;
+    uint16_t* yr = e_out + (int64_t) row * 2048;
+    uint16_t* ny = n_out + (int64_t) row * 2048;
+    float v[16];
+    float ss = 0.0f;
+    int n = 0;
+    for (int d = threadIdx.x; d < 2048; d += blockDim.x) {
+        v[n] = bf2f(xr[d]);
+        ss += v[n] * v[n];
+        ++n;
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / 2048.0f + eps);
+    n = 0;
+    for (int d = threadIdx.x; d < 2048; d += blockDim.x, ++n) {
+        const uint16_t y = f2bf(v[n] * inv * bf2f(w[d]));
+        yr[d] = y;
+        ny[d] = y;
     }
 }
 
@@ -1202,6 +1237,9 @@ void d2_add_to_f32(const uint16_t* a, const uint16_t* b, float* out, int64_t n, 
 void d2_scale_bf16(uint16_t* y, float scale, int64_t n, void* stream) {
     scale_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(y, scale, n);
 }
+void d2_scale_add_bf16(const uint16_t* a, const uint16_t* b, float scale, uint16_t* out, int64_t n, void* stream) {
+    scale_add_bf16_k<<<blocks_for(n, kThreads), kThreads, 0, (cudaStream_t) stream>>>(a, b, scale, out, n);
+}
 void d2_scale_rows_bf16(uint16_t* y, const uint16_t* gate, int64_t rows, int D, void* stream) {
     scale_rows_k<<<blocks_for(rows * D, kThreads), kThreads, 0, (cudaStream_t) stream>>>(y, gate, rows, D);
 }
@@ -1213,6 +1251,10 @@ void d2_swiglu_bf16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t
 }
 void d2_rmsnorm_bf16(const uint16_t* x, const uint16_t* w, uint16_t* out, int64_t rows, int D, float eps, void* stream) {
     rmsnorm_k<0><<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(x, w, out, rows, D, eps);
+}
+void d2_rmsnorm_e7(const uint16_t* ea, const uint16_t* e_pred, const uint16_t* w, uint16_t* out, uint16_t* norm_out,
+                   float eps, void* stream) {
+    rmsnorm_e7_k<<<7, kThreads, 0, (cudaStream_t) stream>>>(ea, e_pred, w, out, norm_out, eps);
 }
 void d2_aux_norm5(const uint16_t* aux, const uint16_t* w5, const uint8_t* valid, uint16_t* out, int M, int D, float eps,
                   void* stream) {
