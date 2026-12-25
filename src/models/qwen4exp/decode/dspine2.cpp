@@ -598,9 +598,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                               in.gdn_slot + i, vp, im.gdn_ogated, 1, 7, wy ? 1 : 0, eps, s);
                 if (prof && im.gdn_ev[li - 2][1] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][1], s);
                 ok = ok && gemm(im.gdn_ogated, L.gdn_out_proj, im.go, 7, 4096, H);
-                d2_slat(im.stats, L.gate_s_down, L.gate_s_down_bias, im.slat, 7, s);
                 ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
-                d2_lat_g(im.hd, im.slat, im.latg, 7 * 128, s);
+                d2_slat_latg(im.stats, L.gate_s_down, L.gate_s_down_bias, im.hd, im.latg, 7, s);
                 ok = ok && gemm_bw(im.latg, L.gate_up, im.dyng, 7, 128, H);
             }
             // o_adapt: ao += linear(silu(linear(ao, down)), up)
@@ -627,11 +626,11 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm_bw(im.vact, hp.read_up, im.rup, 6, 384, H);
                 d2_scale_bf16(im.rup, im.rscale[li], 6 * H, s);
                 d2_add_bf16(im.hq_n, im.rup, im.hq, 6 * H, s);
-                // the router's cluster ids first, then one head launch for the core list and the six dynamic lists
+                // the router's cluster ids first (top2 + the two clusters + clamp in one launch), then one head launch
+                // for the core list and the six dynamic lists
                 ok = ok && gemm(im.hq, hp.cluster_router, im.crl, 6, H, 1024);
-                d2_top2(im.crl, im.top2, 6, s);
-                d2_cluster_select(im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6, s);
-                d2_clamp_ids(im.dyn_ids, 6 * 512, V, s);
+                d2_dyn_ids_prep(im.crl, im.top2, wts_.cluster_token_ids, wts_.cluster_is_novel, im.dyn_ids, im.dyn_nov, 6,
+                                V, s);
                 if (im.head->i8p() != nullptr) {
                     kernels::w8a8_quantize_bf16(im.hq, im.key, H, 6, s);
                     kernels::i8p_head_rows_core_dyn(im.head->i8p(), H, V, im.core_ids32, 8192, im.dyn_ids, 512, im.key, 6,
@@ -641,8 +640,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                     d2_gather_logits(im.logits_full, im.core_ids32, im.core_logits, 6, 8192, V, 0, 8192, s);
                     d2_gather_logits(im.logits_full, im.dyn_ids, im.dyn_logits, 6, 512, V, 512, 512, s);
                 }
-                d2_mask_neg_inf(im.dyn_logits, im.dyn_nov, 6 * 512, s);
-                d2_qsp_softmax(im.core_logits, im.dyn_logits, im.p_core, im.p_dyn, 6, 512, im.beta[li], s);
+                // the softmax masks non-novel clusters itself (d2_mask_neg_inf folded in)
+                d2_qsp_softmax(im.core_logits, im.dyn_logits, im.p_core, im.p_dyn, 6, 512, im.beta[li], s, im.dyn_nov);
                 ok = ok && gemm_nn(im.p_core, im.emb_core, im.e_pred, 6, 8192, H);
                 mark(3 + li * 2);
                 native_embed()->gather_weighted_add(im.dyn_ids, im.p_dyn, 6, 512, im.e_pred, 1.0e-5f, s);
@@ -669,11 +668,11 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
         }
         if (!ok) break;
-        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7). The screened head reads
-        //    the 6-bit planes for every row (a quarter fewer bytes), scores exactly only the rows whose upper edge
-        //    reaches the 1024-candidate threshold (`i8p_vhead` keeps the exact top-K for any K up to 1024), and the
-        //    tail rescores the shortlist exactly anyway.
-        static const bool pass1_screen = basalt::core::exp_flag("ds_pass1_screen", 1.0) != 0.0;
+        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7). The screened head
+        //    (i8p_vhead with keep up to 1024, `--exp ds_pass1_screen=1`) is exact but was measured slower than the
+        //    plain head at this K (1.5 ms against 0.87 ms: the 1024-candidate threshold lists too many rows for the
+        //    exact pass), so the exact head is the default.
+        static const bool pass1_screen = basalt::core::exp_flag("ds_pass1_screen", 0.0) != 0.0;
         if (im.head->i8p() != nullptr && pass1_screen) {
             kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
             kernels::i8p_vhead(im.head->i8p(), H, V, im.key, steps, im.logits7, im.vhead_keep, im.vhead_scratch, s);

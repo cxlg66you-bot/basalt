@@ -600,23 +600,25 @@ __global__ void qsp_writeback_k(const uint16_t* h, const uint16_t* wproj, const 
 }
 
 __global__ void qsp_softmax_k(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int k_dyn,
-                              float beta) {
+                              float beta, const uint8_t* nov) {
     __shared__ float red[8];
     const int r = blockIdx.x;
     const float* cr = core + (int64_t) r * 8192;
     const float* dr = dyn + (int64_t) r * k_dyn;
+    // non-novel clusters read as the -1e9 d2_mask_neg_inf leaves (value times beta, before the max and the sums)
+    const auto dv = [&](int i) { return (nov != nullptr && !nov[(int64_t) r * k_dyn + i]) ? -1.0e9f : dr[i]; };
     float mx = -1.0e30f;
     for (int i = threadIdx.x; i < 8192; i += blockDim.x) mx = fmaxf(mx, cr[i] * beta);
-    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) mx = fmaxf(mx, dr[i] * beta);
+    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) mx = fmaxf(mx, dv(i) * beta);
     mx = block_max(mx, red);
     float s = 0.0f;
     for (int i = threadIdx.x; i < 8192; i += blockDim.x) s += expf(cr[i] * beta - mx);
-    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) s += expf(dr[i] * beta - mx);
+    for (int i = threadIdx.x; i < k_dyn; i += blockDim.x) s += expf(dv(i) * beta - mx);
     const float inv = 1.0f / block_sum(s, red);
     for (int i = threadIdx.x; i < 8192; i += blockDim.x)
         p_core[(int64_t) r * 8192 + i] = f2bf(expf(cr[i] * beta - mx) * inv);
     for (int i = threadIdx.x; i < k_dyn; i += blockDim.x)
-        p_dyn[(int64_t) r * k_dyn + i] = f2bf(expf(dr[i] * beta - mx) * inv);
+        p_dyn[(int64_t) r * k_dyn + i] = f2bf(expf(dv(i) * beta - mx) * inv);
 }
 __global__ void weighted_acc_k(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int k_dyn, int D) {
     const int r = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
@@ -1507,8 +1509,8 @@ void d2_qsp_writeback(const uint16_t* h, const uint16_t* wproj, const uint16_t* 
                                                                                hn_out, D, w_scale, eps);
 }
 void d2_qsp_softmax(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int64_t rows, int k_dyn,
-                    float beta, void* stream) {
-    qsp_softmax_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(core, dyn, p_core, p_dyn, k_dyn, beta);
+                    float beta, void* stream, const uint8_t* nov) {
+    qsp_softmax_k<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>(core, dyn, p_core, p_dyn, k_dyn, beta, nov);
 }
 void d2_weighted_acc(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int64_t rows, int k_dyn, int D,
                      void* stream) {

@@ -451,17 +451,24 @@ void Engine::ds_ring_reset(cudaStream_t s) {
 }
 
 // The draft confidence calibration curve: cand_pick's value is the softmax mass of the pick among the 1024 pass-1
-// candidates, but the window policy wants the chance the target accepts the draft at its depth.  On the 12 GB laptop's
-// Qwen4 pack a logistic fit over 245 tested drafts (127 windows, the x19 run) of
-//   P(accept | raw p, depth j) = sigmoid(a + b logit(p) + c j)
-// gives a = -0.6975, b = 0.5662, c = 0.0185: the raw softmax is heavily overconfident near 1 (p = 0.99 -> ~0.87,
-// p = 0.85 -> ~0.57, p = 0.5 -> ~0.33), and the depth term narrows deeper drafts a little.  --exp ds_conf_cal=0 keeps
-// the raw value (the pre-calibration behaviour).
-static float ds_conf_calib(float p, int depth) {
-    p = std::clamp(p, 0.005f, 0.995f);
-    const float lg = std::log(p / (1.0f - p));
-    const float z = -0.6975f + 0.5662f * lg + 0.0185f * (float) depth;
-    return 1.0f / (1.0f + std::exp(-z));
+// candidates, while the window policy's Dflash2 bin table maps a chance to the acceptance it expects.  The table is
+// over-confident between 0.85 and 0.99, so the raw value is mapped to the chance whose table bin is the acceptance the
+// drafts actually showed.  The curve is a piecewise-linear fit of an isotonic regression over 639 tested drafts (309
+// windows, the 12 GB laptop's Qwen4 pack, pooled greedy and sampled, each conditioned on its prefix accepted):
+//   raw < 0.45 -> ~0.3;  0.5..0.78 -> ~0.5;  0.8..0.85 -> ~0.64;  0.88..0.977 -> ~0.75;  0.987..0.995 -> ~0.85;
+//   0.9957..0.9974 -> ~0.93;  >= 0.998 -> ~0.99 (kept: those drafts are ~99% accepted).
+// --exp ds_conf_cal=0 keeps the raw value (the pre-calibration behaviour).
+static float ds_conf_calib(float p) {
+    static constexpr int kN = 14;
+    static constexpr float kX[kN] = {0.0f,   0.45f,  0.50f,  0.78f,  0.80f,   0.85f,  0.88f,
+                                     0.977f, 0.987f, 0.995f, 0.9957f, 0.9974f, 0.998f, 1.0f};
+    static constexpr float kY[kN] = {0.35f,  0.45f,  0.60f,  0.66f,  0.72f,   0.75f,  0.84f,
+                                     0.84f,  0.92f,  0.92f,  0.955f, 0.975f,  0.994f, 0.994f};
+    if (!(p > kX[0])) return kY[0];
+    for (int i = 1; i < kN; ++i)
+        if (p <= kX[i])
+            return kY[i - 1] + (kY[i] - kY[i - 1]) * (p - kX[i - 1]) / (kX[i] - kX[i - 1]);
+    return kY[kN - 1];
 }
 
 // the DSpine2 drafter: up to `n` proposals from the anchor (the tail steps the next window can carry), reading the
@@ -627,7 +634,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
         const float raw = conf7[j] > 0.0f ? conf7[j] : 0.75f;
-        const float c = (ds_conf_cal ? ds_conf_calib(raw, j) : raw) * ds_conf_scale;
+        const float c = (ds_conf_cal ? ds_conf_calib(raw) : raw) * ds_conf_scale;
         solo_conf_[j] = ds_conf_flat > 0.0f ? ds_conf_flat : std::clamp(c, 0.0f, 1.0f);
     }
     solo_n_ = steps;

@@ -132,9 +132,10 @@ void d2_qsp_writeback(const uint16_t* h, const uint16_t* wproj, const uint16_t* 
 
 // ---- QSP softmax and readout ----
 // logits_core [rows][8192], logits_dyn [rows][K_DYN]; p_core/p_dyn bf16; beta a host scalar; a masked entry has been
-// passed as -1e9 in logits_dyn.
+// passed as -1e9 in logits_dyn, or is masked here when `nov` (the cluster's novelty bytes) is given (non-novel entries
+// read as -1e9 before the max and the sums, as d2_mask_neg_inf would have left them).
 void d2_qsp_softmax(const float* core, const float* dyn, uint16_t* p_core, uint16_t* p_dyn, int64_t rows, int k_dyn,
-                    float beta, void* stream);
+                    float beta, void* stream, const uint8_t* nov = nullptr);
 // out[m][d] = bf16( f32(init[m][d]) + sum_k p_dyn[m][k] * e_rows[m][k][d] )  (e_rows f32)
 void d2_weighted_acc(const uint16_t* p_dyn, const float* e_rows, uint16_t* out, int64_t rows, int k_dyn, int D,
                      void* stream);
@@ -192,8 +193,16 @@ void d2_top2(const uint16_t* logits, int32_t* out, int64_t rows, void* stream);
 void d2_cluster_select(const int32_t* top2, const int32_t* cluster_token_ids, const uint8_t* cluster_is_novel,
                        int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, void* stream);
 void d2_clamp_ids(int32_t* ids, int64_t n, int V, void* stream);
+// top2 + the two clusters' select + clamp of ids in [0, V) in one launch: writes top2 (rows*2), dyn_ids [rows*2][256]
+// clamped and dyn_nov [rows*2][256] (the same values d2_top2, d2_cluster_select and d2_clamp_ids produce in turn).
+void d2_dyn_ids_prep(const uint16_t* logits, int32_t* top2, const int32_t* cluster_token_ids,
+                     const uint8_t* cluster_is_novel, int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, int V,
+                     void* stream);
 void d2_lat_g(const uint16_t* hd, const float* s_lat, uint16_t* out, int64_t n, void* stream);
 void d2_slat(const float* stats, const float* s_down, const float* bias, float* out, int64_t rows, void* stream);
+// d2_slat then d2_lat_g in one launch: s = bias + stats[r] * s_down[c]; out = silu(bf16(hd) + s)
+void d2_slat_latg(const float* stats, const float* s_down, const float* bias, const uint16_t* hd, uint16_t* out,
+                  int64_t rows, void* stream);
 void d2_mask_neg_inf(float* out, const uint8_t* nov, int64_t n, void* stream);
 
 // ---- ALiBi tables (host computes, small device uploads handled by the caller) ----

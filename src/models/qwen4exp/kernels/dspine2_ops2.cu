@@ -139,6 +139,55 @@ __global__ void mask_k(float* out, const uint8_t* nov, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         if (!nov[i]) out[i] = -1.0e9f;
 }
+// top2_k's scan, then cluster_select_k's two rows (clamped into [0, V)) for the row's two clusters, in one block a row.
+__global__ void dyn_ids_prep_k(const uint16_t* logits, int32_t* top2_out, const int32_t* tok, const uint8_t* novel,
+                               int32_t* ids, uint8_t* nov, int V) {
+    __shared__ float sv1[256], sv2[256];
+    __shared__ int32_t si1[256], si2[256];
+    __shared__ int32_t sel[2];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const uint16_t* lr = logits + (int64_t) r * 1024;
+    float b1 = bf2f(lr[tid]), b2 = bf2f(lr[tid + 256]);
+    int i1 = tid, i2 = tid + 256;
+    if (b2 > b1 || (b2 == b1 && i2 < i1)) {
+        const float tf = b1; b1 = b2; b2 = tf;
+        const int ti = i1; i1 = i2; i2 = ti;
+    }
+    top2_insert(bf2f(lr[tid + 512]), tid + 512, b1, i1, b2, i2);
+    top2_insert(bf2f(lr[tid + 768]), tid + 768, b1, i1, b2, i2);
+    sv1[tid] = b1; si1[tid] = i1;
+    sv2[tid] = b2; si2[tid] = i2;
+    __syncthreads();
+    if (tid == 0) {
+        b1 = sv1[0]; i1 = si1[0];
+        b2 = sv2[0]; i2 = si2[0];
+        for (int t = 1; t < 256; ++t) {
+            top2_insert(sv1[t], si1[t], b1, i1, b2, i2);
+            top2_insert(sv2[t], si2[t], b1, i1, b2, i2);
+        }
+        top2_out[r * 2 + 0] = i1;
+        top2_out[r * 2 + 1] = i2;
+        sel[0] = (i1 < 0 || i1 >= 1024) ? 0 : i1;
+        sel[1] = (i2 < 0 || i2 >= 1024) ? 0 : i2;
+    }
+    __syncthreads();
+    for (int s = 0; s < 2; ++s) {
+        const int cl = sel[s];
+        int v = tok[(int64_t) cl * 256 + tid];
+        if (v < 0) v = 0;
+        if (v >= V) v = V - 1;
+        ids[(int64_t) (r * 2 + s) * 256 + tid] = v;
+        nov[(int64_t) (r * 2 + s) * 256 + tid] = novel[(int64_t) cl * 256 + tid];
+    }
+}
+// slat_k then lat_g_k at the same (r, c) element: s = bias + stats . s_down; out = silu(bf16(hd) + s)
+__global__ void slat_latg_k(const float* stats, const float* sd, const float* bias, const uint16_t* hd, uint16_t* out) {
+    const int c = threadIdx.x, r = blockIdx.x;
+    float v = bias[c];
+    for (int j = 0; j < 32; ++j) v += stats[r * 32 + j] * sd[c * 32 + j];
+    const float u = bf2f(hd[r * 128 + c]) + v;
+    out[r * 128 + c] = f2bf(u * sigf(u));
+}
 }  // namespace
 
 void d2_taps6(const uint16_t* aux_prev, const uint16_t* h_prev, const uint8_t* valid, uint16_t* out, int D,
@@ -173,6 +222,16 @@ void d2_slat(const float* stats, const float* s_down, const float* bias, float* 
 }
 void d2_mask_neg_inf(float* out, const uint8_t* nov, int64_t n, void* stream) {
     mask_k<<<256, 256, 0, (cudaStream_t) stream>>>(out, nov, n);
+}
+void d2_dyn_ids_prep(const uint16_t* logits, int32_t* top2, const int32_t* cluster_token_ids,
+                     const uint8_t* cluster_is_novel, int32_t* dyn_ids, uint8_t* dyn_nov, int64_t rows, int V,
+                     void* stream) {
+    dyn_ids_prep_k<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(logits, top2, cluster_token_ids, cluster_is_novel,
+                                                                      dyn_ids, dyn_nov, V);
+}
+void d2_slat_latg(const float* stats, const float* s_down, const float* bias, const uint16_t* hd, uint16_t* out,
+                  int64_t rows, void* stream) {
+    slat_latg_k<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(stats, s_down, bias, hd, out);
 }
 
 }  // namespace basalt::kernels
