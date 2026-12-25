@@ -22,6 +22,7 @@ namespace basalt::core {
 namespace {
 
 using namespace dspine2;
+namespace nvfp4p = basalt::kernels::nvfp4p;
 
 constexpr int kMaxSessions = 64;
 
