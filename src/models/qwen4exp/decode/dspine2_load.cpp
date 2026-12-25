@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -237,6 +238,71 @@ void quant_rows_i8(const uint16_t* src, int64_t out_r, int64_t in_c, int8_t* cod
     }
 }
 
+// ---- NVFP4 planes (include/basalt/kernels/nvfp4_planes.hpp) from a BF16 matrix, on the host. The steps mirror
+// nvfp4_planes.cu's to_planes_kernel: a global scale gs = the matrix's largest |v| / (6 * 448) (the device FP32
+// multiplier kept right after the planes), per 16 values the UE4M3 scale of their largest |v| / (6 gs), codes
+// v / (scale * gs) rounded to E2M1 nearest with ties to the even code, saturating.
+float ue4m3_decode(unsigned b) {
+    const int e = (int) ((b >> 3) & 15u), m = (int) (b & 7u);
+    if (e == 0) return (float) m / 512.0f;   // 2^-6 * m / 8
+    return (1.0f + (float) m * 0.125f) * std::ldexp(1.0f, e - 7);
+}
+
+unsigned ue4m3_encode(float x) {
+    if (!(x > 0.0f)) return 0;
+    if (x >= 448.0f) return 0x7eu;   // satfinite: the largest finite E4M3 (0x7f is NaN)
+    int e = 0;
+    const float fr = std::frexp(x, &e);   // x = fr * 2^e, fr in [0.5, 1)
+    const int E = e - 1;                   // x = (2 fr) * 2^E, 2 fr in [1, 2)
+    if (E < -6) {                          // subnormal: value m * 2^-9
+        long m = std::lrint(x * 512.0f);
+        if (m >= 8) return 1u << 3;        // rounds up into the smallest normal (2^-6)
+        return (unsigned) (m < 0 ? 0 : m);
+    }
+    long m = std::lrint((2.0f * fr - 1.0f) * 8.0f);
+    int exp = E + 7;
+    if (m == 8) { m = 0; ++exp; }
+    if (exp > 15) { exp = 15; m = 6; }
+    if (exp == 15 && m > 6) m = 6;
+    return (unsigned) ((exp << 3) | m);
+}
+
+unsigned e2m1_encode(float x) {
+    const float a = std::fabs(x);
+    const unsigned c = a <= 0.25f ? 0u : a < 0.75f ? 1u : a <= 1.25f ? 2u : a < 1.75f ? 3u : a <= 2.5f ? 4u
+                     : a < 3.5f ? 5u : a <= 5.0f ? 6u : 7u;
+    return c | (x < 0.0f && c ? 8u : 0u);
+}
+
+void quant_rows_nvfp4(const uint16_t* src, int64_t out_r, int64_t in_c, uint8_t* planes, float* scale_out) {
+    float amax = 0.0f;
+    for (int64_t i = 0; i < out_r * in_c; ++i) amax = std::fmax(amax, std::fabs(bf16_to_f32_h(src[i])));
+    const float gs = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
+    *scale_out = gs;
+    const size_t code_bytes = (size_t) out_r * (size_t) in_c / 2;
+    std::memset(planes, 0, (size_t) nvfp4p::bytes(out_r, in_c));
+    uint8_t* codes = planes;
+    uint8_t* scales = planes + code_bytes;
+    for (int64_t r = 0; r < out_r; ++r) {
+        const uint16_t* row = src + r * in_c;
+        for (int64_t g = 0; g < in_c / 16; ++g) {
+            float gm = 0.0f;
+            for (int k = 0; k < 16; ++k) gm = std::fmax(gm, std::fabs(bf16_to_f32_h(row[g * 16 + k])));
+            const unsigned sb = ue4m3_encode(gm > 0.0f ? gm / (6.0f * gs) : 0.0f);
+            scales[nvfp4p::scale_index(r, g, in_c)] = (uint8_t) sb;
+            const float sd = ue4m3_decode(sb);
+            const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                const unsigned c = e2m1_encode(bf16_to_f32_h(row[g * 16 + k]) * inv);
+                const int64_t idx = r * in_c + g * 16 + k;
+                uint8_t& byte = codes[idx >> 1];
+                if ((idx & 1) == 0) byte = (uint8_t) ((byte & 0xf0u) | c);
+                else byte = (uint8_t) ((byte & 0x0fu) | (c << 4));
+            }
+        }
+    }
+}
+
 struct PackedOffsets {
     size_t norm = 0, context_norm = 0, context_proj = 0, layer_fusion = 0;
     size_t aux_down = 0, aux_up = 0, aux_norms[5] = {};
@@ -284,15 +350,6 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
         std::memcpy(out.data() + off, host.data() + t.get("offset")->u, bytes);
         return off;
     };
-    auto i8_from = [&](const uint16_t* src, int64_t out_r, int64_t in_c) -> size_t {
-        const size_t cbytes = (size_t) out_r * (size_t) in_c;
-        const size_t off = align_push(cbytes + (size_t) out_r * 4);
-        quant_rows_i8(src, out_r, in_c, (int8_t*) (out.data() + off), (float*) (out.data() + off + cbytes));
-        return off;
-    };
-    auto i8 = [&](const std::string& name, int64_t out_r, int64_t in_c) -> size_t {
-        return i8_from((const uint16_t*) span_ptr(name), out_r, in_c);
-    };
     auto i8_concat = [&](std::initializer_list<std::pair<const uint16_t*, int64_t>> parts, int64_t in_c) -> size_t {
         int64_t tot_r = 0;
         for (const auto& p : parts) tot_r += p.second;
@@ -306,17 +363,39 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
         }
         return off;
     };
+    auto nv_from = [&](const uint16_t* src, int64_t out_r, int64_t in_c) -> size_t {
+        const size_t bytes = (size_t) nvfp4p::bytes(out_r, in_c);
+        const size_t off = align_push(bytes + 4);
+        float sc = 0.0f;
+        quant_rows_nvfp4(src, out_r, in_c, out.data() + off, &sc);
+        std::memcpy(out.data() + off + bytes, &sc, 4);
+        return off;
+    };
+    auto nv = [&](const std::string& name, int64_t out_r, int64_t in_c) -> size_t {
+        return nv_from((const uint16_t*) span_ptr(name), out_r, in_c);
+    };
+    auto nv_concat = [&](std::initializer_list<std::pair<const uint16_t*, int64_t>> parts, int64_t in_c) -> size_t {
+        int64_t tot_r = 0;
+        for (const auto& p : parts) tot_r += p.second;
+        std::vector<uint16_t> tmp((size_t) tot_r * (size_t) in_c);
+        int64_t r0 = 0;
+        for (const auto& p : parts) {
+            std::memcpy(tmp.data() + r0 * in_c, p.first, (size_t) p.second * (size_t) in_c * 2);
+            r0 += p.second;
+        }
+        return nv_from(tmp.data(), tot_r, in_c);
+    };
     const int64_t H = kHidden;
     PackedOffsets p{};
     p.norm = raw("norm.weight");
     p.context_norm = raw("context_norm.weight");
-    p.context_proj = i8("context_proj.weight", H, H * 6);
+    p.context_proj = nv("context_proj.weight", H, H * 6);
     p.layer_fusion = raw("layer_fusion_weights");
-    p.aux_down = i8("aux_fusion.down.weight", kAuxRank, H * kLayers);
-    p.aux_up = i8("aux_fusion.up.weight", H, kAuxRank);
+    p.aux_down = nv("aux_fusion.down.weight", kAuxRank, H * kLayers);
+    p.aux_up = nv("aux_fusion.up.weight", H, kAuxRank);
     for (int i = 0; i < kLayers; ++i)
         p.aux_norms[i] = raw("aux_fusion.norms." + std::to_string(i) + ".weight");
-    p.slot_init_down = i8("slot_init.down.weight", 6 * kCtxRank, 2 * H);
+    p.slot_init_down = nv("slot_init.down.weight", 6 * kCtxRank, 2 * H);
     p.slot_init_enorm = raw("slot_init.enorm.weight");
     p.slot_init_hnorm = raw("slot_init.hnorm.weight");
     p.slot_init_embed = raw("slot_init.slot_embed");
@@ -327,23 +406,23 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
             const uint16_t* sj = su + (size_t) j * kCtxRank * H;
             for (int64_t k = 0; k < kCtxRank; ++k)
                 for (int64_t n = 0; n < H; ++n) tr[(size_t) n * kCtxRank + k] = sj[(size_t) k * H + n];
-            p.slot_init_up_t[j] = i8_from(tr.data(), H, kCtxRank);
+            p.slot_init_up_t[j] = nv_from(tr.data(), H, kCtxRank);
         }
     }
-    p.mtp_eh = i8("mtp_slot0.eh_proj.weight", H, 2 * H);
+    p.mtp_eh = nv("mtp_slot0.eh_proj.weight", H, 2 * H);
     p.mtp_enorm = raw("mtp_slot0.enorm.weight");
     p.mtp_hnorm = raw("mtp_slot0.hnorm.weight");
     p.mtp_gate = raw("mtp_slot0.gate");
-    p.tail_down = i8("tail_corrector.down_proj.weight", H, H);
-    p.tail_up = i8("tail_corrector.up_proj.weight", H, kFf);
-    p.tail_gate = i8("tail_corrector.gate_proj.weight", H, kFf);
+    p.tail_down = nv("tail_corrector.down_proj.weight", H, H);
+    p.tail_up = nv("tail_corrector.up_proj.weight", H, kFf);
+    p.tail_gate = nv("tail_corrector.gate_proj.weight", H, kFf);
     p.tail_embed_norm = raw("tail_corrector.embed_norm.weight");
     p.tail_h_norm = raw("tail_corrector.h_norm.weight");
     p.tail_lm_norm = raw("tail_corrector.lm_norm.weight");
-    p.tail_pfx_k = i8("tail_corrector.pfx_k.weight", H, H);
-    p.tail_pfx_q = i8("tail_corrector.pfx_q.weight", H, H);
-    p.tail_pfx_v = i8("tail_corrector.pfx_v.weight", H, H);
-    p.tail_pfx_o = i8("tail_corrector.pfx_o.weight", H, H);
+    p.tail_pfx_k = nv("tail_corrector.pfx_k.weight", H, H);
+    p.tail_pfx_q = nv("tail_corrector.pfx_q.weight", H, H);
+    p.tail_pfx_v = nv("tail_corrector.pfx_v.weight", H, H);
+    p.tail_pfx_o = nv("tail_corrector.pfx_o.weight", H, H);
     p.tail_pfx_norm = raw("tail_corrector.pfx_norm.weight");
     p.core_ids = raw("bridge.core_ids");
     p.cluster_token_ids = raw("bridge.cluster_token_ids");
@@ -354,7 +433,7 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
     p.read_res_scales = raw("bridge.read_res_scales");
     p.steer_scales = raw("bridge.steer_scales");
     p.write_scales = raw("bridge.write_scales");
-    p.innov_down = i8("bridge.innov_down.weight", kQspTranslator, 5 * kQspSpine);
+    p.innov_down = nv("bridge.innov_down.weight", kQspTranslator, 5 * kQspSpine);
     p.innov_norm = raw("bridge.innov_norm.weight");
     p.innov_up = raw("bridge.innov_up.weight");
     p.spine_norm = raw("bridge.spine_norm.weight");
@@ -363,36 +442,36 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
         auto& L = p.layers[l];
         L.in_norm = raw(pre + "input_layernorm.weight");
         L.post_norm = raw(pre + "post_attention_layernorm.weight");
-        L.mlp_gate = i8(pre + "mlp.gate_proj.weight", kFf, H);
-        L.mlp_up = i8(pre + "mlp.up_proj.weight", kFf, H);
-        L.mlp_down = i8(pre + "mlp.down_proj.weight", H, kFf);
+        L.mlp_gate = nv(pre + "mlp.gate_proj.weight", kFf, H);
+        L.mlp_up = nv(pre + "mlp.up_proj.weight", kFf, H);
+        L.mlp_down = nv(pre + "mlp.down_proj.weight", H, kFf);
         L.attn_conv_base = raw(pre + "attn_conv.base_kernel");
-        L.attn_conv_proj = i8(pre + "attn_conv.kernel_projection.weight", 512, H);
+        L.attn_conv_proj = nv(pre + "attn_conv.kernel_projection.weight", 512, H);
         L.mlp_conv_base = raw(pre + "mlp_conv.base_kernel");
-        L.mlp_conv_proj = i8(pre + "mlp_conv.kernel_projection.weight", 512, H);
+        L.mlp_conv_proj = nv(pre + "mlp_conv.kernel_projection.weight", 512, H);
         L.ctx_inject_gate = raw(pre + "ctx_inject_gate");
-        L.ctx_inject_proj = i8(pre + "ctx_inject_proj.weight", H, H);
-        L.qsa_q_proj = i8(pre + "qsa_reader.q_proj.weight", 8192, H);
-        L.qsa_k_proj = i8(pre + "qsa_reader.k_proj.weight", 512, H);
-        L.qsa_v_proj = i8(pre + "qsa_reader.v_proj.weight", 512, H);
-        L.qsa_o_proj = i8(pre + "qsa_reader.o_proj.weight", H, kHeads * kHeadDim);
+        L.ctx_inject_proj = nv(pre + "ctx_inject_proj.weight", H, H);
+        L.qsa_q_proj = nv(pre + "qsa_reader.q_proj.weight", 8192, H);
+        L.qsa_k_proj = nv(pre + "qsa_reader.k_proj.weight", 512, H);
+        L.qsa_v_proj = nv(pre + "qsa_reader.v_proj.weight", 512, H);
+        L.qsa_o_proj = nv(pre + "qsa_reader.o_proj.weight", H, kHeads * kHeadDim);
         L.qsa_q_norm = raw(pre + "qsa_reader.q_norm.weight");
         L.qsa_k_norm = raw(pre + "qsa_reader.k_norm.weight");
-        L.qsa_o_adapt_down = i8(pre + "qsa_reader.o_adapt_down.weight", kHeadDim, H);
-        L.qsa_o_adapt_up = i8(pre + "qsa_reader.o_adapt_up.weight", H, kHeadDim);
+        L.qsa_o_adapt_down = nv(pre + "qsa_reader.o_adapt_down.weight", kHeadDim, H);
+        L.qsa_o_adapt_up = nv(pre + "qsa_reader.o_adapt_up.weight", H, kHeadDim);
         L.qsa_q_scale = raw(pre + "qsa_reader.q_scale");
         L.qsa_sink_logits = raw(pre + "qsa_reader.sink_logits");
         if (l >= 2) {
             L.gate_base_scale = raw(pre + "clsm_gate.base_scale");
             L.gate_up = raw(pre + "clsm_gate.gate_up.weight");
-            L.gate_h_down = i8(pre + "clsm_gate.h_down.weight", 128, H);
+            L.gate_h_down = nv(pre + "clsm_gate.h_down.weight", 128, H);
             L.gate_s_down_bias = raw(pre + "clsm_gate.s_down.bias");
             L.gate_s_down = raw(pre + "clsm_gate.s_down.weight");
             L.gdn_conv_q = raw(pre + "gdn_reader.conv_q_weight");
-            L.gdn_in_proj_z = i8(pre + "gdn_reader.in_proj_z.weight", 2 * H, H);
+            L.gdn_in_proj_z = nv(pre + "gdn_reader.in_proj_z.weight", 2 * H, H);
             L.gdn_norm = raw(pre + "gdn_reader.norm.weight");
-            L.gdn_out_proj = i8(pre + "gdn_reader.out_proj.weight", H, 2 * H);
-            L.gdn_q_proj = i8(pre + "gdn_reader.q_proj.weight", H, H);
+            L.gdn_out_proj = nv(pre + "gdn_reader.out_proj.weight", H, 2 * H);
+            L.gdn_q_proj = nv(pre + "gdn_reader.q_proj.weight", H, H);
         }
         if (l >= 3) {
             L.gdn_A_log = raw(pre + "gdn_reader.A_log");
@@ -402,8 +481,8 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
                                   {(const uint16_t*) span_ptr(pre + "gdn_reader.in_proj_b.weight"), 32}},
                                  H);
             const uint16_t* kv = (const uint16_t*) span_ptr(pre + "gdn_reader.kv_proj.weight");
-            L.gdn_k_proj = i8_from(kv, H, H);
-            L.gdn_v_proj = i8_from(kv + (size_t) H * H, 2 * H, H);
+            L.gdn_k_proj = nv_from(kv, H, H);
+            L.gdn_v_proj = nv_from(kv + (size_t) H * H, 2 * H, H);
         }
     }
     const uint16_t* pfx_k = (const uint16_t*) span_ptr("bridge.pfx_k.weight");
@@ -416,20 +495,20 @@ PackedOffsets pack_weights(const std::map<std::string, Json>& tens, const std::v
         const std::string i = std::to_string(h) + ".";
         auto& Hw = p.hops[h];
         Hw.read_norm = raw("bridge.read_norms." + i + "weight");
-        Hw.read_gate = i8("bridge.read_gate." + i + "weight", kQspTranslator, H);
-        Hw.read_down = i8("bridge.read_down." + i + "weight", kQspTranslator, H);
+        Hw.read_gate = nv("bridge.read_gate." + i + "weight", kQspTranslator, H);
+        Hw.read_down = nv("bridge.read_down." + i + "weight", kQspTranslator, H);
         Hw.read_up = raw("bridge.read_up." + i + "weight");
-        Hw.cluster_router = i8("bridge.cluster_routers." + i + "weight", kQspClusters, H);
-        Hw.w_ena = i8_concat({{pfx_k, 512}, {pfx_v, 512}, {adj_v, 512}, {gate_e, 512},
+        Hw.cluster_router = nv("bridge.cluster_routers." + i + "weight", kQspClusters, H);
+        Hw.w_ena = nv_concat({{pfx_k, 512}, {pfx_v, 512}, {adj_v, 512}, {gate_e, 512},
                               {(const uint16_t*) span_ptr("bridge.steer_e_projs." + i + "weight"), 512}},
                              H);
-        Hw.w_hna = i8_concat({{pfx_q, 512}, {gate_q, 512},
+        Hw.w_hna = nv_concat({{pfx_q, 512}, {gate_q, 512},
                               {(const uint16_t*) span_ptr("bridge.ctx_mods." + i + "weight"), 512}},
                              H);
         Hw.emb_norm = raw("bridge.emb_norms." + i + "weight");
         Hw.state_norm = raw("bridge.state_norms." + i + "weight");
-        Hw.steer_out_proj = i8("bridge.steer_out_projs." + i + "weight", H, 2 * kQspSpine);
-        Hw.write_proj = i8("bridge.write_projs." + i + "weight", H, kQspSpine);
+        Hw.steer_out_proj = nv("bridge.steer_out_projs." + i + "weight", H, 2 * kQspSpine);
+        Hw.write_proj = nv("bridge.write_projs." + i + "weight", H, kQspSpine);
     }
     return p;
 }
@@ -438,32 +517,38 @@ void resolve_weights(const PackedOffsets& p, uint8_t* w, Weights& t) {
     const auto b = [&](size_t off) -> const uint16_t* { return (const uint16_t*) (w + off); };
     const auto f = [&](size_t off) -> const float* { return (const float*) (w + off); };
     const auto q = [&](size_t off) -> const int8_t* { return (const int8_t*) (w + off); };
+    const auto nvm = [&](size_t off, int64_t rows, int64_t K) -> Nvfp4Mat {
+        Nvfp4Mat m;
+        m.w = w + off;
+        m.scale = (const float*) (w + off + nvfp4p::bytes(rows, K));
+        return m;
+    };
     t.norm = b(p.norm);
     t.context_norm = b(p.context_norm);
-    t.context_proj = q(p.context_proj);
+    t.context_proj = nvm(p.context_proj, kHidden, kHidden * 6);
     t.layer_fusion = f(p.layer_fusion);
-    t.aux_down = q(p.aux_down);
-    t.aux_up = q(p.aux_up);
+    t.aux_down = nvm(p.aux_down, kAuxRank, kHidden * kLayers);
+    t.aux_up = nvm(p.aux_up, kHidden, kAuxRank);
     for (int i = 0; i < kLayers; ++i) t.aux_norms[i] = b(p.aux_norms[i]);
-    t.slot_init_down = q(p.slot_init_down);
+    t.slot_init_down = nvm(p.slot_init_down, 6 * kCtxRank, 2 * kHidden);
     t.slot_init_enorm = b(p.slot_init_enorm);
     t.slot_init_hnorm = b(p.slot_init_hnorm);
     t.slot_init_embed = b(p.slot_init_embed);
-    for (int j = 0; j < 6; ++j) t.slot_init_up_t[j] = q(p.slot_init_up_t[j]);
-    t.mtp_eh = q(p.mtp_eh);
+    for (int j = 0; j < 6; ++j) t.slot_init_up_t[j] = nvm(p.slot_init_up_t[j], kHidden, kCtxRank);
+    t.mtp_eh = nvm(p.mtp_eh, kHidden, 2 * kHidden);
     t.mtp_enorm = b(p.mtp_enorm);
     t.mtp_hnorm = b(p.mtp_hnorm);
     t.mtp_gate = b(p.mtp_gate);
-    t.tail_down = q(p.tail_down);
-    t.tail_up = q(p.tail_up);
-    t.tail_gate = q(p.tail_gate);
+    t.tail_down = nvm(p.tail_down, kHidden, kHidden);
+    t.tail_up = nvm(p.tail_up, kHidden, kFf);
+    t.tail_gate = nvm(p.tail_gate, kHidden, kFf);
     t.tail_embed_norm = b(p.tail_embed_norm);
     t.tail_h_norm = b(p.tail_h_norm);
     t.tail_lm_norm = b(p.tail_lm_norm);
-    t.tail_pfx_k = q(p.tail_pfx_k);
-    t.tail_pfx_q = q(p.tail_pfx_q);
-    t.tail_pfx_v = q(p.tail_pfx_v);
-    t.tail_pfx_o = q(p.tail_pfx_o);
+    t.tail_pfx_k = nvm(p.tail_pfx_k, kHidden, kHidden);
+    t.tail_pfx_q = nvm(p.tail_pfx_q, kHidden, kHidden);
+    t.tail_pfx_v = nvm(p.tail_pfx_v, kHidden, kHidden);
+    t.tail_pfx_o = nvm(p.tail_pfx_o, kHidden, kHidden);
     t.tail_pfx_norm = b(p.tail_pfx_norm);
     t.core_ids = (const int64_t*) (w + p.core_ids);
     t.cluster_token_ids = (const int32_t*) (w + p.cluster_token_ids);
@@ -474,7 +559,7 @@ void resolve_weights(const PackedOffsets& p, uint8_t* w, Weights& t) {
     t.read_res_scales = f(p.read_res_scales);
     t.steer_scales = f(p.steer_scales);
     t.write_scales = f(p.write_scales);
-    t.innov_down = q(p.innov_down);
+    t.innov_down = nvm(p.innov_down, kQspTranslator, 5 * kQspSpine);
     t.innov_norm = b(p.innov_norm);
     t.innov_up = b(p.innov_up);
     t.spine_norm = b(p.spine_norm);
@@ -483,60 +568,60 @@ void resolve_weights(const PackedOffsets& p, uint8_t* w, Weights& t) {
         LayerWeights& L = t.layers[l];
         L.in_norm = b(Lp.in_norm);
         L.post_norm = b(Lp.post_norm);
-        L.mlp_gate = q(Lp.mlp_gate);
-        L.mlp_up = q(Lp.mlp_up);
-        L.mlp_down = q(Lp.mlp_down);
+        L.mlp_gate = nvm(Lp.mlp_gate, kFf, kHidden);
+        L.mlp_up = nvm(Lp.mlp_up, kFf, kHidden);
+        L.mlp_down = nvm(Lp.mlp_down, kHidden, kFf);
         L.attn_conv_base = b(Lp.attn_conv_base);
-        L.attn_conv_proj = q(Lp.attn_conv_proj);
+        L.attn_conv_proj = nvm(Lp.attn_conv_proj, 512, kHidden);
         L.mlp_conv_base = b(Lp.mlp_conv_base);
-        L.mlp_conv_proj = q(Lp.mlp_conv_proj);
+        L.mlp_conv_proj = nvm(Lp.mlp_conv_proj, 512, kHidden);
         L.ctx_inject_gate = b(Lp.ctx_inject_gate);
-        L.ctx_inject_proj = q(Lp.ctx_inject_proj);
-        L.qsa_q_proj = q(Lp.qsa_q_proj);
-        L.qsa_k_proj = q(Lp.qsa_k_proj);
-        L.qsa_v_proj = q(Lp.qsa_v_proj);
-        L.qsa_o_proj = q(Lp.qsa_o_proj);
+        L.ctx_inject_proj = nvm(Lp.ctx_inject_proj, kHidden, kHidden);
+        L.qsa_q_proj = nvm(Lp.qsa_q_proj, 8192, kHidden);
+        L.qsa_k_proj = nvm(Lp.qsa_k_proj, 512, kHidden);
+        L.qsa_v_proj = nvm(Lp.qsa_v_proj, 512, kHidden);
+        L.qsa_o_proj = nvm(Lp.qsa_o_proj, kHidden, kHeads * kHeadDim);
         L.qsa_q_norm = b(Lp.qsa_q_norm);
         L.qsa_k_norm = b(Lp.qsa_k_norm);
-        L.qsa_o_adapt_down = q(Lp.qsa_o_adapt_down);
-        L.qsa_o_adapt_up = q(Lp.qsa_o_adapt_up);
+        L.qsa_o_adapt_down = nvm(Lp.qsa_o_adapt_down, kHeadDim, kHidden);
+        L.qsa_o_adapt_up = nvm(Lp.qsa_o_adapt_up, kHidden, kHeadDim);
         L.qsa_q_scale = b(Lp.qsa_q_scale);
         L.qsa_sink_logits = f(Lp.qsa_sink_logits);
         if (l >= 2) {
             L.gate_base_scale = f(Lp.gate_base_scale);
             L.gate_up = b(Lp.gate_up);
-            L.gate_h_down = q(Lp.gate_h_down);
+            L.gate_h_down = nvm(Lp.gate_h_down, 128, kHidden);
             L.gate_s_down_bias = f(Lp.gate_s_down_bias);
             L.gate_s_down = f(Lp.gate_s_down);
             L.gdn_conv_q = b(Lp.gdn_conv_q);
-            L.gdn_in_proj_z = q(Lp.gdn_in_proj_z);
+            L.gdn_in_proj_z = nvm(Lp.gdn_in_proj_z, 2 * kHidden, kHidden);
             L.gdn_norm = b(Lp.gdn_norm);
-            L.gdn_out_proj = q(Lp.gdn_out_proj);
-            L.gdn_q_proj = q(Lp.gdn_q_proj);
+            L.gdn_out_proj = nvm(Lp.gdn_out_proj, kHidden, 2 * kHidden);
+            L.gdn_q_proj = nvm(Lp.gdn_q_proj, kHidden, kHidden);
         }
         if (l >= 3) {
             L.gdn_A_log = f(Lp.gdn_A_log);
             L.gdn_conv_kv = b(Lp.gdn_conv_kv);
             L.gdn_dt_bias = f(Lp.gdn_dt_bias);
             L.gdn_ab = q(Lp.gdn_ab);
-            L.gdn_k_proj = q(Lp.gdn_k_proj);
-            L.gdn_v_proj = q(Lp.gdn_v_proj);
+            L.gdn_k_proj = nvm(Lp.gdn_k_proj, kHidden, kHidden);
+            L.gdn_v_proj = nvm(Lp.gdn_v_proj, 2 * kHidden, kHidden);
         }
     }
     for (int h = 0; h < 4; ++h) {
         const auto& Hp = p.hops[h];
         HopWeights& Hw = t.hops[h];
         Hw.read_norm = b(Hp.read_norm);
-        Hw.read_gate = q(Hp.read_gate);
-        Hw.read_down = q(Hp.read_down);
+        Hw.read_gate = nvm(Hp.read_gate, kQspTranslator, kHidden);
+        Hw.read_down = nvm(Hp.read_down, kQspTranslator, kHidden);
         Hw.read_up = b(Hp.read_up);
-        Hw.cluster_router = q(Hp.cluster_router);
-        Hw.w_ena = q(Hp.w_ena);
-        Hw.w_hna = q(Hp.w_hna);
+        Hw.cluster_router = nvm(Hp.cluster_router, kQspClusters, kHidden);
+        Hw.w_ena = nvm(Hp.w_ena, 2560, kHidden);
+        Hw.w_hna = nvm(Hp.w_hna, 1536, kHidden);
         Hw.emb_norm = b(Hp.emb_norm);
         Hw.state_norm = b(Hp.state_norm);
-        Hw.steer_out_proj = q(Hp.steer_out_proj);
-        Hw.write_proj = q(Hp.write_proj);
+        Hw.steer_out_proj = nvm(Hp.steer_out_proj, kHidden, 2 * kQspSpine);
+        Hw.write_proj = nvm(Hp.write_proj, kHidden, kQspSpine);
     }
 }
 

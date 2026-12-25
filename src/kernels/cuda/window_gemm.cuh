@@ -591,6 +591,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             if (col >= T || (!TM && r >= rows)) continue;
                             const float v = acc[mt][t][j] * sc;
                             const int64_t cg = c0 + col;
+                            if (epi == (int) Epilogue::StoreBf16) {
+                                a.y16[mat][cg * ld + r] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+                                continue;
+                            }
                             if (epi == (int) Epilogue::AddBf16) {
                                 uint16_t* d16 = a.y16[mat] + cg * ld + r;
                                 // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
@@ -608,6 +612,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             };
             if constexpr (!TM) {
                 write(a.epi);
+            } else if (a.epi == (int) Epilogue::StoreBf16) {
+                write((int) Epilogue::StoreBf16);
             } else if (a.epi == (int) Epilogue::AddBf16) {
                 write((int) Epilogue::AddBf16);
             } else if (a.epi == (int) Epilogue::Add) {

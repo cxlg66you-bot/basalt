@@ -56,15 +56,16 @@ struct Matrix {
     int64_t ld_y = 0;
     const uint8_t* scales = nullptr;   // NVFP4, Q8: the scale plane when `rows` are the first rows of a larger matrix (null: after
                                        // the codes of these rows)
-    uint16_t* y16 = nullptr;           // AddBf16: the BF16 rows added into (y unused)
+    uint16_t* y16 = nullptr;           // AddBf16 / StoreBf16: the BF16 rows written or added into (y unused)
     const float* row_scales = nullptr; // F8: row r's scale row_scales[r] in place of `scale`
 };
 
 enum class Epilogue {
-    Store,    // y = scale * W x
-    Add,      // y += scale * W x
-    AddBf16,  // y16 = bf16(float(y16) + scale * W x): a BF16 residual, the add in fp32, rounded once
-    SwiGLU,   // two matrices of the same rows (gate, up): m[0].y = silu(s_g gate x) * (s_u up x)
+    Store,     // y = scale * W x
+    Add,       // y += scale * W x
+    AddBf16,   // y16 = bf16(float(y16) + scale * W x): a BF16 residual, the add in fp32, rounded once
+    SwiGLU,    // two matrices of the same rows (gate, up): m[0].y = silu(s_g gate x) * (s_u up x)
+    StoreBf16, // y16 = bf16(scale * W x): the product rounded once into BF16 rows (no conversion launch follows)
 };
 
 constexpr int kMaxMatrices = 3;

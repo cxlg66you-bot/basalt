@@ -298,6 +298,7 @@ private:
     float* ds_scores_dev{};  ///< [7][kPass1Keep] the tail's candidate logits, read for draft confidence
     int32_t* ds_q_ids_dev{};  ///< [7][kQn] the drawn drafts' proposal token ids (for rejection-sampling verification)
     float* ds_q_p_dev{};      ///< [7][kQn] their proposal probabilities
+    float* ds_conf_dev{};     ///< [7] the tail's per-draft confidence (the window policy's chance)
     uint8_t* ds_zero_valid_dev{};
     int64_t ds_last_pos = -2;
     int ds_keep_row = -1;

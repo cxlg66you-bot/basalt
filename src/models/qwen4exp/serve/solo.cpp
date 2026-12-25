@@ -514,6 +514,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     sp.q_ids = ds_q_ids_dev;
     sp.q_p = ds_q_p_dev;
     sp.q_n = basalt::kernels::kQn;
+    sp.conf = ds_conf_dev;
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
     in.steps = steps;
@@ -598,15 +599,19 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     const double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
     dspine2.log_prof(commit_ms, sync_ms);
     int32_t out7[7] = {};
+    float conf7[7] = {};
     cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
-    const float ds_conf = (float) basalt::core::exp_flag("ds_conf", 0.75);
+    cudaMemcpy(conf7, ds_conf_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
+    // The window policy's chance: each draft's own confidence from the tail's pick kernel (the softmax probability of
+    // the pick among the pass-1 candidates; for a drawn draft the draw's expected probability), so easy spans widen to
+    // T=5..8 and hard ones narrow, as MTP's per-token probabilities do. --exp ds_conf>0 pins a flat chance instead
+    // (0.75 lands in the Dflash2 0.64 bin, T=4); ds_conf_scale > 1 raises the confidences toward wider windows.
+    const float ds_conf_flat = (float) basalt::core::exp_flag("ds_conf", 0.0);
+    const float ds_conf_scale = (float) basalt::core::exp_flag("ds_conf_scale", 1.0);
     for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
-        // The window policy's chance: a flat calibrated value (--exp ds_conf) the length rule maps to the window this
-        // machine's verify cost per row and acceptance pay for. The tail's softmax share (pass1_conf16) read flat on
-        // prose and pinned the window at 2 rows; 1.0 opened it to the whole block (8 rows, 22% acceptance, 72 tok/s
-        // here). 0.75 lands in the Dflash2 0.64 bin, keeping three drafts (T=4).
-        solo_conf_[j] = ds_conf;
+        const float c = conf7[j] > 0.0f ? conf7[j] * ds_conf_scale : 0.75f;
+        solo_conf_[j] = ds_conf_flat > 0.0f ? ds_conf_flat : std::clamp(c, 0.0f, 1.0f);
     }
     solo_n_ = steps;
     if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)

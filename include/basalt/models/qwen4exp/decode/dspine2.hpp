@@ -100,64 +100,71 @@ struct Dspine2Config {
 
 namespace dspine2 {
 
+/// A projection's weights in NVFP4 planes (nvfp4_planes.hpp) with its device FP32 tensor scale: the layout the decode
+/// window products (window_gemm.hpp) read. dspine2_load.cpp converts the section's BF16 rows at load.
+struct Nvfp4Mat {
+    const uint8_t* w = nullptr;
+    const float* scale = nullptr;
+};
+
 /// One drafter layer's tensors, as the checkpoint stores them (BF16 tensors are uint16_t pairs, F32 tensors float):
 /// the input/post-attention norms, the dense SwiGLU MLP and the two-tap convolutions, the QSA reader, and (layers 2..4)
 /// the CLSM GDN reader (the last two layers' WY reader adds the state matrices).
 struct LayerWeights {
     const uint16_t* in_norm = nullptr;
     const uint16_t* post_norm = nullptr;
-    const int8_t* mlp_gate = nullptr;           ///< kNativeI8Row [6144][H]
-    const int8_t* mlp_up = nullptr;             ///< kNativeI8Row [6144][H]
-    const int8_t* mlp_down = nullptr;           ///< kNativeI8Row [H][6144]
+    Nvfp4Mat mlp_gate;                          ///< [6144][H]
+    Nvfp4Mat mlp_up;                            ///< [6144][H]
+    Nvfp4Mat mlp_down;                          ///< [H][6144]
     const uint16_t* attn_conv_base = nullptr;   ///< [2][2][H]
-    const int8_t* attn_conv_proj = nullptr;     ///< kNativeI8Row [512][H]
+    Nvfp4Mat attn_conv_proj;                    ///< [512][H]
     const uint16_t* mlp_conv_base = nullptr;    ///< [2][2][H]
-    const int8_t* mlp_conv_proj = nullptr;      ///< kNativeI8Row [512][H]
+    Nvfp4Mat mlp_conv_proj;                     ///< [512][H]
     const uint16_t* ctx_inject_gate = nullptr;
-    const int8_t* ctx_inject_proj = nullptr;    ///< kNativeI8Row [H][H]
-    const int8_t* qsa_q_proj = nullptr;         ///< kNativeI8Row [8192][H]
-    const int8_t* qsa_k_proj = nullptr;         ///< kNativeI8Row [512][H]
-    const int8_t* qsa_v_proj = nullptr;         ///< kNativeI8Row [512][H]
-    const int8_t* qsa_o_proj = nullptr;         ///< kNativeI8Row [H][4096]
+    Nvfp4Mat ctx_inject_proj;                   ///< [H][H]
+    Nvfp4Mat qsa_q_proj;                        ///< [8192][H]
+    Nvfp4Mat qsa_k_proj;                        ///< [512][H]
+    Nvfp4Mat qsa_v_proj;                        ///< [512][H]
+    Nvfp4Mat qsa_o_proj;                        ///< [H][4096]
     const uint16_t* qsa_q_norm = nullptr;       ///< [256]
     const uint16_t* qsa_k_norm = nullptr;       ///< [256]
-    const int8_t* qsa_o_adapt_down = nullptr;   ///< kNativeI8Row [256][H]
-    const int8_t* qsa_o_adapt_up = nullptr;     ///< kNativeI8Row [H][256]
+    Nvfp4Mat qsa_o_adapt_down;                  ///< [256][H]
+    Nvfp4Mat qsa_o_adapt_up;                    ///< [H][256]
     const uint16_t* qsa_q_scale = nullptr;      ///< [16][256]
     const float* qsa_sink_logits = nullptr;     ///< [16]
     // the CLSM GDN reader (layers 2..4): the gate, the shared q/z/out projections and the q convolution
     const float* gate_base_scale = nullptr;     ///< [H]
     const uint16_t* gate_up = nullptr;          ///< [H][128] (bf16: k=128)
-    const int8_t* gate_h_down = nullptr;        ///< kNativeI8Row [128][H]
+    Nvfp4Mat gate_h_down;                       ///< [128][H]
     const float* gate_s_down_bias = nullptr;    ///< [128]
     const float* gate_s_down = nullptr;         ///< [128][32]
     const uint16_t* gdn_conv_q = nullptr;       ///< [H][4]
-    const int8_t* gdn_in_proj_z = nullptr;      ///< kNativeI8Row [2H][H]
+    Nvfp4Mat gdn_in_proj_z;                     ///< [2H][H]
     const uint16_t* gdn_norm = nullptr;         ///< [128]
-    const int8_t* gdn_out_proj = nullptr;       ///< kNativeI8Row [H][2H]
-    const int8_t* gdn_q_proj = nullptr;         ///< kNativeI8Row [H][H]
+    Nvfp4Mat gdn_out_proj;                      ///< [H][2H]
+    Nvfp4Mat gdn_q_proj;                        ///< [H][H]
     // the WY reader (layers 3 and 4): the kv projections, the conv and the gating vectors
     const float* gdn_A_log = nullptr;           ///< [32]
     const uint16_t* gdn_conv_kv = nullptr;      ///< [3H][4]
     const float* gdn_dt_bias = nullptr;         ///< [32]
-    const int8_t* gdn_ab = nullptr;             ///< kNativeI8Row [64][H] (in_proj_a || in_proj_b)
-    const int8_t* gdn_k_proj = nullptr;         ///< kNativeI8Row [H][H]
-    const int8_t* gdn_v_proj = nullptr;         ///< kNativeI8Row [2H][H]
+    const int8_t* gdn_ab = nullptr;             ///< kNativeI8Row [64][H] (in_proj_a || in_proj_b; rows 64 are not a plane's 128)
+    Nvfp4Mat gdn_k_proj;                        ///< [H][H]
+    Nvfp4Mat gdn_v_proj;                        ///< [2H][H]
 };
 
 /// One QSP bridge hop's (0..3) tensors.
 struct HopWeights {
     const uint16_t* read_norm = nullptr;        ///< [H]
-    const int8_t* read_gate = nullptr;          ///< kNativeI8Row [384][H]
-    const int8_t* read_down = nullptr;          ///< kNativeI8Row [384][H]
+    Nvfp4Mat read_gate;                         ///< [384][H]
+    Nvfp4Mat read_down;                         ///< [384][H]
     const uint16_t* read_up = nullptr;          ///< [H][384] (bf16: k=384)
-    const int8_t* cluster_router = nullptr;     ///< kNativeI8Row [1024][H]
-    const int8_t* w_ena = nullptr;              ///< kNativeI8Row [2560][H] (pfx_k/v, adj_v, gate_e, steer_e_proj)
-    const int8_t* w_hna = nullptr;              ///< kNativeI8Row [1536][H] (pfx_q, gate_q, ctx_mod)
+    Nvfp4Mat cluster_router;                    ///< [1024][H]
+    Nvfp4Mat w_ena;                             ///< [2560][H] (pfx_k/v, adj_v, gate_e, steer_e_proj)
+    Nvfp4Mat w_hna;                             ///< [1536][H] (pfx_q, gate_q, ctx_mod)
     const uint16_t* emb_norm = nullptr;         ///< [H]
     const uint16_t* state_norm = nullptr;       ///< [H]
-    const int8_t* steer_out_proj = nullptr;     ///< kNativeI8Row [H][1024]
-    const int8_t* write_proj = nullptr;         ///< kNativeI8Row [H][512]
+    Nvfp4Mat steer_out_proj;                    ///< [H][1024]
+    Nvfp4Mat write_proj;                        ///< [H][512]
 };
 
 /// Every tensor of the drafter's section, resolved from meta.dspine2.tensors by `load` (the targets' layer names and
@@ -166,31 +173,31 @@ struct Weights {
     // entry and context
     const uint16_t* norm = nullptr;              ///< final norm, [H]
     const uint16_t* context_norm = nullptr;      ///< [H]
-    const int8_t* context_proj = nullptr;        ///< kNativeI8Row [H][6H]
+    Nvfp4Mat context_proj;                       ///< [H][6H]
     const float* layer_fusion = nullptr;         ///< [5][6]
-    const int8_t* aux_down = nullptr;            ///< kNativeI8Row [512][5H]
-    const int8_t* aux_up = nullptr;              ///< kNativeI8Row [H][512]
+    Nvfp4Mat aux_down;                           ///< [512][5H]
+    Nvfp4Mat aux_up;                             ///< [H][512]
     const uint16_t* aux_norms[5] = {};           ///< [H] each
-    const int8_t* slot_init_down = nullptr;      ///< kNativeI8Row [6*512][2H]
+    Nvfp4Mat slot_init_down;                     ///< [6*512][2H]
     const uint16_t* slot_init_enorm = nullptr;   ///< [H]
     const uint16_t* slot_init_hnorm = nullptr;   ///< [H]
     const uint16_t* slot_init_embed = nullptr;   ///< [6][H]
-    const int8_t* slot_init_up_t[6] = {};        ///< kNativeI8Row [H][512] each (transposed from [6][512][H])
-    const int8_t* mtp_eh = nullptr;              ///< kNativeI8Row [H][2H]
+    Nvfp4Mat slot_init_up_t[6];                  ///< [H][512] each (transposed from [6][512][H])
+    Nvfp4Mat mtp_eh;                             ///< [H][2H]
     const uint16_t* mtp_enorm = nullptr;         ///< [H]
     const uint16_t* mtp_hnorm = nullptr;         ///< [H]
     const uint16_t* mtp_gate = nullptr;          ///< [H]
     // the causal tail corrector
-    const int8_t* tail_down = nullptr;           ///< kNativeI8Row [H][H]
-    const int8_t* tail_up = nullptr;             ///< kNativeI8Row [H][FF]
-    const int8_t* tail_gate = nullptr;           ///< kNativeI8Row [H][FF]
+    Nvfp4Mat tail_down;                          ///< [H][H]
+    Nvfp4Mat tail_up;                            ///< [H][FF]
+    Nvfp4Mat tail_gate;                          ///< [H][FF]
     const uint16_t* tail_embed_norm = nullptr;   ///< [H]
     const uint16_t* tail_h_norm = nullptr;       ///< [H]
     const uint16_t* tail_lm_norm = nullptr;      ///< [H]
-    const int8_t* tail_pfx_k = nullptr;          ///< kNativeI8Row [H][H]
-    const int8_t* tail_pfx_q = nullptr;          ///< kNativeI8Row [H][H]
-    const int8_t* tail_pfx_v = nullptr;          ///< kNativeI8Row [H][H]
-    const int8_t* tail_pfx_o = nullptr;          ///< kNativeI8Row [H][H]
+    Nvfp4Mat tail_pfx_k;                         ///< [H][H]
+    Nvfp4Mat tail_pfx_q;                         ///< [H][H]
+    Nvfp4Mat tail_pfx_v;                         ///< [H][H]
+    Nvfp4Mat tail_pfx_o;                         ///< [H][H]
     const uint16_t* tail_pfx_norm = nullptr;     ///< [H]
     // the QSP bridge's shared tensors
     const int64_t* core_ids = nullptr;           ///< [8192]
@@ -202,7 +209,7 @@ struct Weights {
     const float* read_res_scales = nullptr;      ///< [4]
     const float* steer_scales = nullptr;         ///< [4]
     const float* write_scales = nullptr;         ///< [4]
-    const int8_t* innov_down = nullptr;          ///< kNativeI8Row [384][5*512]
+    Nvfp4Mat innov_down;                         ///< [384][5*512]
     const uint16_t* innov_norm = nullptr;        ///< [H]
     const uint16_t* innov_up = nullptr;          ///< [H][384] (bf16: k=384)
     const uint16_t* spine_norm = nullptr;        ///< [512]

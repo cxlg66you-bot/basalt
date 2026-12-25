@@ -939,12 +939,28 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
             for (int i = 1; i < 32; ++i)
                 if (red[i] > b || (red[i] == b && red_i[i] < bt)) { b = red[i]; bt = red_i[i]; }
             out[0] = ids[bt];
+            red[0] = b;
+        }
+        __syncthreads();
+        if (p->conf != nullptr) {   // the argmax's softmax probability among the K candidates (its draft confidence)
+            const float mx = red[0];
+            float sg = (tid < K) ? expf(scores[tid] - mx) : 0.0f;
+            for (int o = 16; o > 0; o >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, o);
+            if ((tid & 31) == 0) red[tid >> 5] = sg;
+            __syncthreads();
+            if (tid == 0) {
+                float w = 0.0f;
+                for (int i = 0; i < (K + 31) / 32; ++i) w += red[i];
+                p->conf[step] = w > 0.0f ? 1.0f / w : 0.0f;
+            }
         }
         return;
     }
     const float inv_t = 1.0f / p->temp;
     __shared__ float sp[1024];
     __shared__ int32_t si[1024];
+    __shared__ int s_keep;
+    __shared__ float s_kmass;
     const float v = (tid < K) ? scores[tid] * inv_t : -1.0e30f;
     float m = v;
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -1017,6 +1033,8 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         if (keep > qn) keep = qn;
         float kmass = 0.0f;
         for (int i = 0; i < keep; ++i) kmass += sp[i];
+        s_keep = keep;
+        s_kmass = kmass;
         int picked = si[keep - 1];
         if (kmass > 0.0f) {
             const float target = u * kmass;
@@ -1042,6 +1060,20 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
                     qprob[i] = 0.0f;
                 }
             }
+        }
+    }
+    if (p->conf != nullptr) {   // the draw's expected probability under the full candidate law: sum_r q(r) p(r)
+        __syncthreads();
+        const int keep = s_keep;
+        const float pv = (tid < keep) ? sp[tid] : 0.0f;
+        float sq = pv * pv;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((tid & 31) == 0) red[tid >> 5] = sq;
+        __syncthreads();
+        if (tid == 0) {
+            float w = 0.0f;
+            for (int i = 0; i < (keep + 31) / 32; ++i) w += red[i];
+            p->conf[step] = s_kmass > 0.0f ? w / s_kmass : 0.0f;
         }
     }
 }

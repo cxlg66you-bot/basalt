@@ -7,6 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/dspine2_ops.hpp"
@@ -55,6 +56,8 @@ struct Dspine2Drafter::Impl {
     uint16_t *xrow_bf = nullptr, *cat = nullptr, *in_lat = nullptr, *in_delta = nullptr, *m_out = nullptr, *hn_t = nullptr;
     uint16_t *gu_g = nullptr, *gu_u = nullptr, *sw = nullptr, *swd = nullptr, *mn = nullptr;
     float *act_f32 = nullptr, *out_f32 = nullptr, *gu_g_f32 = nullptr, *gu_u_f32 = nullptr;
+    uint16_t* act_w = nullptr;   ///< the SwiGLU epilogue's bf16 rows (the next product's activation; wgemm::act_bytes(kFf))
+    kernels::wgemm::Workspace ws{};   ///< the window products' split-K scratch (sized at bind over the calls the draft makes)
     void* xq = nullptr;
     void* key = nullptr;
     cudaEvent_t prof_ev[23] = {};
@@ -296,7 +299,63 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         std::max({kernels::native_q8_1_bytes(6144, 7), kernels::native_q8_1_bytes(6 * H, 1), (size_t) 7 * H * 8 + 4096});
     im->xq = take(xq_bytes);
     im->key = take(256);
+    im->act_w = (uint16_t*) take(kernels::wgemm::act_bytes(dspine2::kFf));
     if (off > (32ull << 20)) { err = "dspine2: bind: the scratch plan overran"; return false; }
+    // the window products' split-K workspace: the most any call the draft makes needs (its shapes alone plan it)
+    {
+        size_t need_p = 0, need_t = 0;
+        auto need = [&](int nm, int64_t K, std::initializer_list<int64_t> rows, kernels::wgemm::Epilogue epi) {
+            kernels::wgemm::Call c;
+            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.K = K;
+            c.n = nm;
+            c.epi = epi;
+            int i = 0;
+            for (int64_t r : rows) {
+                c.m[i].w = (const uint8_t*) (uintptr_t) 256;
+                c.m[i].rows = r;
+                ++i;
+            }
+            size_t pf = 0, tk = 0;
+            kernels::wgemm::workspace_need(c, pf, tk);
+            need_p = std::max(need_p, pf);
+            need_t = std::max(need_t, tk);
+        };
+        const auto SB = kernels::wgemm::Epilogue::StoreBf16;
+        const auto SW = kernels::wgemm::Epilogue::SwiGLU;
+        const int64_t FF = dspine2::kFf;
+        need(1, H, {512}, SB);                          // attn_conv_proj, mlp_conv_proj
+        need(3, H, {8192, 512, 512}, SB);               // layer 0 q/k/v
+        need(1, H, {8192}, SB);                         // layers 1..4 q
+        need(2, H, {512, 512}, SB);                     // layers 1..4 k/v
+        need(1, 4096, {2048}, SB);                      // qsa_o_proj, gdn_out_proj
+        need(1, H, {256}, SB);                          // qsa_o_adapt_down
+        need(1, 256, {2048}, SB);                       // qsa_o_adapt_up
+        need(1, H, {2048}, SB);                         // ctx_inject_proj, gdn_q_proj, tail_down, tail_pfx_o
+        need(1, H, {4096}, SB);                         // gdn_in_proj_z
+        need(2, H, {2048, 4096}, SB);                   // gdn k/v
+        need(3, H, {2048, 2048, 4096}, SB);             // gdn boundary rows (T=3)
+        need(1, H, {128}, SB);                          // gate_h_down
+        need(2, H, {FF, FF}, SW);                       // mlp gate/up
+        need(1, FF, {2048}, SB);                        // mlp_down
+        need(2, H, {384, 384}, SB);                     // hop read_gate/read_down
+        need(1, H, {1024}, SB);                         // cluster_router
+        need(1, H, {2560}, SB);                         // w_ena
+        need(1, H, {1536}, SB);                         // w_hna
+        need(1, 512, {2048}, SB);                       // write_proj, slot_init_up, aux_up
+        need(1, 1024, {2048}, SB);                      // steer_out_proj
+        need(1, 5 * 512, {384}, SB);                    // innov_down
+        need(2, 3 * H, {2048, 2048}, SW);               // tail gate/up
+        need(3, H, {2048, 2048, 2048}, SB);             // tail pfx q/k/v
+        need(1, 6 * H, {2048}, SB);                     // context_proj
+        need(1, 5 * H, {512}, SB);                      // aux_down
+        need(1, 2 * H, {2048}, SB);                     // mtp_eh
+        need(1, 2 * H, {3072}, SB);                     // slot_init_down
+        im->ws.partial_floats = need_p;
+        im->ws.tickets_n = need_t;
+        if (need_p > 0 && (im->ws.partial = (float*) alloc(need_p * 4)) == nullptr) return false;
+        if (need_t > 0 && (im->ws.tickets = (int32_t*) alloc(need_t * 4)) == nullptr) return false;
+    }
     for (cudaEvent_t& ev : im->prof_ev)
         if (cudaEventCreate(&ev) != cudaSuccess) { ev = nullptr; break; }
     for (auto& pair : im->qsa_ev)
@@ -333,23 +392,59 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         else kernels::native_i8row_mmvq_tiles_multi_bf16(bm, nm, im.xq, k, rows, s);
         return true;
     };
-    auto gemm = [&](const uint16_t* x, const int8_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
+    // The decode window products (window_gemm.hpp) against the NVFP4 planes: up to three matrices of one K in a launch,
+    // the f32 product rounded once into BF16 rows (StoreBf16) — no conversion launch after the product.
+    auto nv_call = [&](const uint16_t* x, int rows, int k, int nm, const dspine2::Nvfp4Mat* const* wm, const int64_t* n_out,
+                       uint16_t* const* ys, kernels::wgemm::Epilogue epi, uint16_t* act_out) -> bool {
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = k;
+        c.n = nm;
+        c.epi = epi;
+        c.act_out = act_out;
+        for (int m = 0; m < nm; ++m) {
+            c.m[m].w = wm[m]->w;
+            c.m[m].rows = n_out[m];
+            c.m[m].scale = wm[m]->scale;
+            c.m[m].y16 = ys[m];
+            c.m[m].ld_y = n_out[m];
+        }
+        kernels::wgemm::gemm(c, x, rows, im.ws, s);
+        return true;
+    };
+    auto gemm = [&](const uint16_t* x, const dspine2::Nvfp4Mat& wt, uint16_t* y, int rows, int k, int n) -> bool {
+        const dspine2::Nvfp4Mat* wm[1] = {&wt};
+        const int64_t no[1] = {n};
+        uint16_t* ys[1] = {y};
+        return nv_call(x, rows, k, 1, wm, no, ys, kernels::wgemm::Epilogue::StoreBf16, nullptr);
+    };
+    auto gemm2 = [&](const uint16_t* x, const dspine2::Nvfp4Mat& w0, uint16_t* y0, int n0, const dspine2::Nvfp4Mat& w1, uint16_t* y1,
+                     int n1, int rows, int k) -> bool {
+        const dspine2::Nvfp4Mat* wm[2] = {&w0, &w1};
+        const int64_t no[2] = {n0, n1};
+        uint16_t* ys[2] = {y0, y1};
+        return nv_call(x, rows, k, 2, wm, no, ys, kernels::wgemm::Epilogue::StoreBf16, nullptr);
+    };
+    auto gemm3 = [&](const uint16_t* x, const dspine2::Nvfp4Mat& w0, uint16_t* y0, int n0, const dspine2::Nvfp4Mat& w1, uint16_t* y1,
+                     int n1, const dspine2::Nvfp4Mat& w2, uint16_t* y2, int n2, int rows, int k) -> bool {
+        const dspine2::Nvfp4Mat* wm[3] = {&w0, &w1, &w2};
+        const int64_t no[3] = {n0, n1, n2};
+        uint16_t* ys[3] = {y0, y1, y2};
+        return nv_call(x, rows, k, 3, wm, no, ys, kernels::wgemm::Epilogue::StoreBf16, nullptr);
+    };
+    // gate/up as one SwiGLU product: the bf16 rows of silu(gate x) * (up x) land in act_out in the packed layout the
+    // next product's activation reads, so the down projection follows without a swiglu or pack launch.
+    auto swiglu = [&](const uint16_t* x, const dspine2::Nvfp4Mat& gate, const dspine2::Nvfp4Mat& up, uint16_t* act_out, int rows, int k,
+                      int n) -> bool {
+        const dspine2::Nvfp4Mat* wm[2] = {&gate, &up};
+        const int64_t no[2] = {n, n};
+        uint16_t* ys[2] = {nullptr, nullptr};
+        return nv_call(x, rows, k, 2, wm, no, ys, kernels::wgemm::Epilogue::SwiGLU, act_out);
+    };
+    // the one int8-row projection left (gdn_ab: 64 rows are not a plane's 128)
+    auto gemm_i8 = [&](const uint16_t* x, const int8_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
         const kernels::I8RowMat m{wt, im.out_f32, n};
         return gemm_i8_multi(x, rows, k, &m, &y, 1);
-    };
-    auto gemm2 = [&](const uint16_t* x, const int8_t* w0, uint16_t* y0, int n0, const int8_t* w1, uint16_t* y1, int n1,
-                     int rows, int k) -> bool {
-        const kernels::I8RowMat m[2] = {{w0, im.out_f32, n0}, {w1, im.out_f32 + (size_t) rows * n0, n1}};
-        uint16_t* ys[2] = {y0, y1};
-        return gemm_i8_multi(x, rows, k, m, ys, 2);
-    };
-    auto gemm3 = [&](const uint16_t* x, const int8_t* w0, uint16_t* y0, int n0, const int8_t* w1, uint16_t* y1, int n1,
-                     const int8_t* w2, uint16_t* y2, int n2, int rows, int k) -> bool {
-        const kernels::I8RowMat m[3] = {{w0, im.out_f32, n0},
-                                        {w1, im.out_f32 + (size_t) rows * n0, n1},
-                                        {w2, im.out_f32 + (size_t) rows * (n0 + n1), n2}};
-        uint16_t* ys[3] = {y0, y1, y2};
-        return gemm_i8_multi(x, rows, k, m, ys, 3);
     };
     auto gemm_nn = [&](const uint16_t* a, const uint16_t* b, uint16_t* y, int rows, int k, int n) -> bool {
         // y [rows][n] = a [rows][k] (row-major) @ b [k][n] (row-major)
@@ -458,8 +553,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                      gemm(im.hn_conv, L.gdn_in_proj_z, im.zsrc, 7, H, 4096);
                 const uint16_t* bnd = in.gdn_bnd[li - 2] + (size_t) i * 3 * H;
                 if (wy) {
-                    ok = ok && gemm3(im.hn_conv, L.gdn_k_proj, im.kbuf, 2048, L.gdn_v_proj, im.vbuf, 4096,
-                                     L.gdn_ab, im.ab, 64, 7, H) &&
+                    ok = ok && gemm2(im.hn_conv, L.gdn_k_proj, im.kbuf, 2048, L.gdn_v_proj, im.vbuf, 4096, 7, H) &&
+                         gemm_i8(im.hn_conv, L.gdn_ab, im.ab, 7, H, 64) &&
                          gemm3(bnd, L.gdn_q_proj, im.bnd_q, 2048, L.gdn_k_proj, im.bnd_k, 2048,
                                L.gdn_v_proj, im.bnd_v, 4096, 3, H);
                 } else {
@@ -489,9 +584,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             // MLP
             ok = ok && gemm(im.hn, L.mlp_conv_proj, im.ak, 7, H, 512);
             d2_conv2_prep(im.hn, im.ak, L.mlp_conv_base, im.hn_conv, 1, H, s);
-            ok = ok && gemm2(im.hn_conv, L.mlp_gate, im.gbuf, 6144, L.mlp_up, im.ubuf, 6144, 7, H);
-            d2_swiglu_bf16(im.gbuf, im.ubuf, im.gbuf, 7 * 6144, s);
-            ok = ok && gemm(im.gbuf, L.mlp_down, im.mo, 7, 6144, H);
+            ok = ok && swiglu(im.hn_conv, L.mlp_gate, L.mlp_up, im.act_w, 7, H, 6144) &&
+                 gemm(im.act_w, L.mlp_down, im.mo, 7, 6144, H);
             if (li < 4) {
                 d2_conv2_finish(im.mo, im.ak, L.mlp_conv_base, im.h, nullptr, nullptr, im.h, nullptr, 1, H, eps, 0, 0, s);
                 mark(2 + li * 2);
@@ -579,19 +673,16 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             ok = ok && gemm_bf16(im.vact, wts_.innov_up, im.in_delta, 1, 384, H);
             d2_tail_finish(im.hn + (size_t) step * H, im.in_delta, wts_.tail_h_norm, im.m_out, im.hn_t, im.cat, 1, H,
                            eps, s);
-            // fused tail SwiGLU + down projection: cat -> q8_1 -> (gate, up) -> swiglu_down -> bf16
-            d2_bf16_to_q8_1(im.cat, im.xq, 3 * H, 1, s);
-            const I8RowMat tgu[2] = {{wts_.tail_gate, im.gu_g_f32, 2048}, {wts_.tail_up, im.gu_u_f32, 2048}};
-            native_i8row_mmvq_multi(tgu, 2, im.xq, 3 * H, 1, s);
-            native_i8row_swiglu_down(im.gu_g_f32, im.gu_u_f32, wts_.tail_down, im.out_f32, 2048, H, 1, s);
-            d2_to_bf16(im.out_f32, im.swd, H, s);
+            // tail SwiGLU + down projection: cat -> (gate, up) SwiGLU into packed bf16 -> down (bf16)
+            ok = ok && swiglu(im.cat, wts_.tail_gate, wts_.tail_up, im.act_w, 1, 3 * H, 2048) &&
+                 gemm(im.act_w, wts_.tail_down, im.swd, 1, 2048, H);
             d2_add_and_rmsnorm(im.m_out, im.swd, wts_.tail_pfx_norm, im.mn, 1, H, eps, s);
-            d2_bf16_to_q8_1(im.mn, im.xq, H, 1, s);
-            const I8RowMat tpqkv[3] = {{wts_.tail_pfx_q, im.out_f32, H},
-                                       {wts_.tail_pfx_k, im.out_f32 + H, H},
-                                       {wts_.tail_pfx_v, im.out_f32 + 2 * H, H}};
-            native_i8row_mmvq_multi(tpqkv, 3, im.xq, H, 1, s);
-            d2_to_bf16(im.out_f32, im.qkv, 3 * H, s);
+            {
+                const Nvfp4Mat* pw[3] = {&wts_.tail_pfx_q, &wts_.tail_pfx_k, &wts_.tail_pfx_v};
+                const int64_t pn[3] = {H, H, H};
+                uint16_t* py[3] = {im.qkv, im.qkv + H, im.qkv + 2 * H};
+                ok = ok && nv_call(im.mn, 1, H, 3, pw, pn, py, kernels::wgemm::Epilogue::StoreBf16, nullptr);
+            }
             d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
             d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);

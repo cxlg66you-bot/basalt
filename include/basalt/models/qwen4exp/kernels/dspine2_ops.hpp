@@ -12,7 +12,9 @@ inline constexpr int kQn = 64;
 
 // The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes the
 // argmax, true samples at temp/top_k/top_p from a uniform seeded by (seed, step). q_ids/q_p (device [7][q_n], null
-// to skip) receive the kept candidates and their law when drawn; the same law the pick came from.
+// to skip) receive the kept candidates and their law when drawn; the same law the pick came from. conf (device [7],
+// null to skip) receives each step's draft confidence: the softmax probability of the pick among the K candidates
+// (greedy), or the draw's expected probability sum_r q(r) p(r) (drawn), both in [0, 1].
 struct Dspine2SampleParams {
     int drawn = 0;
     float temp = 0.0f;
@@ -22,6 +24,7 @@ struct Dspine2SampleParams {
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
     int q_n = 0;
+    float* conf = nullptr;
 };
 
 // ---- conversions and element-wise rows ----
