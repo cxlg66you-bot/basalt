@@ -13,6 +13,7 @@
 #include "basalt/platform/system.hpp"
 #include "session.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -153,7 +154,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
         if (const Result zr = zero_slot(b, r.n_tokens); !zr.ok()) return zr;
     }
-    if (ds_on && (r.pos == 0 || r.pos != ds_last_pos + 1)) ds_ring_reset(ver.stream());
+    // The ring holds the last committed positions ending at ds_last_pos (the prefill chunk before the first decode
+    // window seeds it). Reset only on a gap, a rewind, or before anything was captured: the first decode window
+    // re-verifies the last prompt token (r.pos == ds_last_pos) and must keep the prompt-seeded rows before it.
+    if (ds_on && (ds_last_pos < 0 || r.pos > ds_last_pos + 1 || r.pos < ds_last_pos)) ds_ring_reset(ver.stream());
     if (r.pos > 0) { if (const Result pr = privatize_slot(b, r.pos); !pr.ok()) return pr; }
     if (const Result br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) return br;
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
@@ -176,8 +180,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     sp.q_ids = nullptr;
     sp.q_p = nullptr;
     sp.q_n = 0;
-    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+    const float draw_scale = (float) basalt::core::exp_flag(df_on ? "df2_draw_temp" : "ds_draw_temp", df_on ? 0.4 : 1.0);
+    if ((df_on || ds_on) && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
         r.n_tokens > 1 && solo_drawn_slot_ == owner && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
         r.n_tokens - 1 <= drawn_n) {
         bool match = true;
@@ -185,10 +189,17 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
             if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
         if (match) {
             sp.n_drawn = r.n_tokens - 1;
-            sp.drafts = dflash2.solo_ids_dev();
-            sp.q_ids = dflash2.solo_q_ids_dev();
-            sp.q_p = dflash2.solo_q_p_dev();
-            sp.q_n = dflash2.config().top_k;
+            if (df_on) {
+                sp.drafts = dflash2.solo_ids_dev();
+                sp.q_ids = dflash2.solo_q_ids_dev();
+                sp.q_p = dflash2.solo_q_p_dev();
+                sp.q_n = dflash2.config().top_k;
+            } else {   // the drawn draft's proposal law q: the sampler accepts it by min(1, p/q), not an exact match
+                sp.drafts = ds_out_dev;
+                sp.q_ids = ds_q_ids_dev;
+                sp.q_p = ds_q_p_dev;
+                sp.q_n = basalt::kernels::kQn;
+            }
         }
     }
     ver.set_sampling(sp);
@@ -287,7 +298,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     solo_n_ = 0;
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
-    if (ds_on) return solo_draft_dspine2(anchor, pos);
+    if (ds_on) return solo_draft_dspine2(anchor, pos, n);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
@@ -405,15 +416,27 @@ void Engine::ds_capture_commit(int keep) {
     if (keep <= 0) return;
     const cudaStream_t s = ver.stream();
     const int rows = ds_cap.rows;
+    const int64_t w0 = solo_pos_, w1 = solo_pos_ + keep - 1;
     for (int t = 0; t < keep; ++t) {
-        const int64_t p = solo_pos_ + t;
+        const int64_t p = w0 + t;
         const int ring = (int) (((p % 3) + 3) % 3);
         for (int l = 0; l < 2; ++l)
             cudaMemcpyAsync(ds_bnd_dev + ((size_t) l * 3 + ring) * 2048, ds_cap_gdn_dev + ((size_t) l * rows + t) * 2048,
                             2048 * 2, cudaMemcpyDeviceToDevice, s);
     }
-    ds_filled = std::min(3, ds_filled + keep);
-    ds_last_pos = solo_pos_ + keep - 1;
+    // the ring's valid tail: contiguous positions ending at ds_last_pos, at most 3. A window that re-verifies the
+    // row the prefill already seeded keeps the rows before it valid; a gap or a rewind starts the tail over.
+    const int64_t old_last = ds_last_pos;
+    const int old_fill = ds_filled;
+    if (old_fill > 0 && w0 >= old_last - 2 && w0 <= old_last + 1) {
+        const int64_t start = old_last - old_fill + 1 < w0 ? old_last - old_fill + 1 : w0;
+        const int64_t last = w1 > old_last ? w1 : old_last;
+        ds_filled = (int) std::min<int64_t>(3, last - start + 1);
+        ds_last_pos = last;
+    } else {
+        ds_filled = (int) std::min<int64_t>(3, keep);
+        ds_last_pos = w1;
+    }
     ds_keep_row = keep - 1;
 }
 
@@ -426,12 +449,14 @@ void Engine::ds_ring_reset(cudaStream_t s) {
     else cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
 }
 
-// the DSpine2 drafter: one greedy block of 7 proposals from the anchor, reading the target's captured state
-Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
+// the DSpine2 drafter: up to `n` proposals from the anchor (the tail steps the next window can carry), reading the
+// target's captured state
+Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     std::string e;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
     if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
+    const int steps = std::clamp(n > 0 ? n : basalt::core::dspine2::kProposals, 1, basalt::core::dspine2::kProposals);
     // solo_kept deferred the GPU commit graph; flush and order so st.gdn_state includes the kept window's tokens.
     // On single GPU, wait on the stream instead of stalling the host before launching the drafter.
     const auto t_c0 = std::chrono::steady_clock::now();
@@ -474,9 +499,11 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     in.h_prev = ds_aux_dev + (size_t) 5 * H;
     in.aux_prev = ds_aux_dev;
     // The tail walk's proposal draw, written to device memory so the captured graph reads it per draft: sampled
-    // requests draw at the target's temperature (scaled), greedy requests take the argmax.
+    // requests draw at the target's temperature (ds_draw_temp, default 1: the proposal q matches the target's own law
+    // and the verifier's rejection sampling keeps it), greedy requests take the argmax. The step writes q (ids and
+    // probabilities over its kept candidates) for the verifier to accept the drawn draft by min(1, p/q).
     basalt::kernels::Dspine2SampleParams sp{};
-    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    const float draw_scale = (float) basalt::core::exp_flag("ds_draw_temp", 1.0);
     if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
         sp.drawn = 1;
         sp.temp = solo_sp_.temperature * draw_scale;
@@ -484,9 +511,13 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
         sp.top_p = solo_sp_.top_p;
         sp.seed = (uint32_t) (solo_sp_.seed ^ ((uint64_t) pos * 2654435761u));
     }
+    sp.q_ids = ds_q_ids_dev;
+    sp.q_p = ds_q_p_dev;
+    sp.q_n = basalt::kernels::kQn;
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
     in.cand_scores = ds_scores_dev;
+    in.steps = steps;
     // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
     // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
     basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,
@@ -567,17 +598,23 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     if (cudaStreamSynchronize(s) != cudaSuccess) return {Status::Error, "dspine2: the draft stream failed"};
     const double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
     dspine2.log_prof(commit_ms, sync_ms);
-    int32_t out7[7];
-    cudaMemcpy(out7, ds_out_dev, sizeof out7, cudaMemcpyDeviceToHost);
+    int32_t out7[7] = {};
+    cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
     const int K1 = basalt::core::dspine2::kPass1Keep;
     float scores[7 * basalt::core::dspine2::kPass1Keep];
     const bool have_scores = ds_scores_dev != nullptr &&
-                             cudaMemcpy(scores, ds_scores_dev, sizeof scores, cudaMemcpyDeviceToHost) == cudaSuccess;
-    for (int j = 0; j < 7; ++j) {
+                             cudaMemcpy(scores, ds_scores_dev, (size_t) steps * K1 * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
         solo_conf_[j] = have_scores ? basalt::core::dspine2::pass1_conf16(scores + j * K1, K1) : 1.0f;
     }
-    solo_n_ = 7;
+    solo_n_ = steps;
+    if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)
+        solo_drawn_slot_ = solo_b_ >= 0 ? solo_b_ : 0;
+        solo_drawn_pos_ = pos;
+        solo_drawn_anchor_ = anchor;
+        solo_drawn_n_ = steps;
+    }
     return {};
 }
 

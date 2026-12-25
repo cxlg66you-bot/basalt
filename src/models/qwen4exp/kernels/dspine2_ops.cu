@@ -990,11 +990,8 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
         }
     }
     if (tid == 0) {
-        const int n = (p->top_k > 0 && p->top_k < K) ? p->top_k : K;
-        if (n <= 0) {
-            out[0] = ids[0];
-            return;
-        }
+        int n = (p->top_k > 0 && p->top_k < K) ? p->top_k : K;
+        if (n <= 0) n = 1;
         uint32_t h = p->seed ^ ((uint32_t) step * 2654435761u);
         h ^= h >> 16;
         h *= 0x7feb352du;
@@ -1011,17 +1008,41 @@ __global__ void cand_pick_k(const float* scores, const int32_t* ids, int32_t* ou
                 break;
             }
         }
-        const float target = u * mass;
-        float cum = 0.0f;
-        int picked = si[cutoff];
-        for (int i = 0; i <= cutoff; ++i) {
-            cum += sp[i];
-            if (target < cum) {
-                picked = si[i];
-                break;
+        // The proposal support: the top-p prefix, at most q_n entries. The pick and q use this renormalised law, so
+        // the sampler's min(1, p(d)/q(d)) sees the distribution the token came from.
+        const int qn = (p->q_ids != nullptr && p->q_p != nullptr && p->q_n > 0)
+                           ? (p->q_n < 1024 ? p->q_n : 1024)
+                           : 1024;
+        int keep = cutoff + 1;
+        if (keep > qn) keep = qn;
+        float kmass = 0.0f;
+        for (int i = 0; i < keep; ++i) kmass += sp[i];
+        int picked = si[keep - 1];
+        if (kmass > 0.0f) {
+            const float target = u * kmass;
+            float cum = 0.0f;
+            for (int i = 0; i < keep; ++i) {
+                cum += sp[i];
+                if (target < cum) {
+                    picked = si[i];
+                    break;
+                }
             }
         }
         out[0] = ids[picked];
+        if (p->q_ids != nullptr && p->q_p != nullptr && p->q_n > 0) {
+            int32_t* qids = p->q_ids + (size_t) step * p->q_n;
+            float* qprob = p->q_p + (size_t) step * p->q_n;
+            for (int i = 0; i < p->q_n; ++i) {
+                if (i < keep && kmass > 0.0f) {
+                    qids[i] = ids[si[i]];
+                    qprob[i] = sp[i] / kmass;
+                } else {
+                    qids[i] = -1;
+                    qprob[i] = 0.0f;
+                }
+            }
+        }
     }
 }
 

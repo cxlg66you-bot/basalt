@@ -30,10 +30,20 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             cudaMemcpyAsync(owner.ds_gdn_bnd_ + ((size_t) plane * 3 + ring) * 2048, m.mixed_h + (size_t) t * N,
                             2048 * 2, cudaMemcpyDeviceToDevice, cs);
         }
-        if (l == 38) {
-            if (owner.ds_gdn_last_pos_ != nullptr) *owner.ds_gdn_last_pos_ = p0 + T - 1;
-            if (owner.ds_gdn_filled_ != nullptr)
-                *owner.ds_gdn_filled_ = std::min(3, *owner.ds_gdn_filled_ + (int) nkeep);
+        if (l == 38 && owner.ds_gdn_last_pos_ != nullptr && owner.ds_gdn_filled_ != nullptr) {
+            // the ring's valid tail: contiguous positions ending at last_pos, at most 3 (a chunk that does not follow
+            // what the ring held starts the tail over at this chunk's last rows)
+            const int64_t old_last = *owner.ds_gdn_last_pos_;
+            const int old_fill = *owner.ds_gdn_filled_;
+            if (old_fill > 0 && p0 >= old_last - 2 && p0 <= old_last + 1) {
+                const int64_t start = old_last - old_fill + 1 < p0 ? old_last - old_fill + 1 : p0;
+                const int64_t last = p0 + T - 1 > old_last ? p0 + T - 1 : old_last;
+                *owner.ds_gdn_filled_ = (int) std::min<int64_t>(3, last - start + 1);
+                *owner.ds_gdn_last_pos_ = last;
+            } else {
+                *owner.ds_gdn_filled_ = (int) nkeep;
+                *owner.ds_gdn_last_pos_ = p0 + T - 1;
+            }
         }
     }
     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;

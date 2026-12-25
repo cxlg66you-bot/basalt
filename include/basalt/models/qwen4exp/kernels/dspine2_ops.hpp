@@ -6,14 +6,22 @@
 
 namespace basalt::kernels {
 
+// The proof q of a drawn draft: the candidate tokens the step kept (descending probability) and their probabilities,
+// over at most kQn entries a step. The sampler verifies a drawn draft by min(1, p(d)/q(d)) instead of an exact match.
+inline constexpr int kQn = 64;
+
 // The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes the
-// argmax, true samples at temp/top_k/top_p from a uniform seeded by (seed, step).
+// argmax, true samples at temp/top_k/top_p from a uniform seeded by (seed, step). q_ids/q_p (device [7][q_n], null
+// to skip) receive the kept candidates and their law when drawn; the same law the pick came from.
 struct Dspine2SampleParams {
     int drawn = 0;
     float temp = 0.0f;
     int top_k = 0;
     float top_p = 1.0f;
     uint32_t seed = 0;
+    int32_t* q_ids = nullptr;
+    float* q_p = nullptr;
+    int q_n = 0;
 };
 
 // ---- conversions and element-wise rows ----

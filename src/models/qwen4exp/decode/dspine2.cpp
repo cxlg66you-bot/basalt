@@ -62,8 +62,8 @@ struct Dspine2Drafter::Impl {
     cudaEvent_t gdn_ev[3][2] = {};
     int prof_n = 0;
     bool prof_pending = false;
-    cudaGraphExec_t graph = nullptr;   ///< the whole draft step captured once (slots=1, i8p head); null until captured
-    bool graphs = true;                ///< turned off for good if a capture or launch fails
+    cudaGraphExec_t graphs[7] = {};    ///< one captured draft step per tail step count (slots=1, i8p head); null until captured
+    bool graphs_ok = true;             ///< turned off for good if a capture or launch fails
 };
 
 namespace {
@@ -80,7 +80,8 @@ uint16_t host_bf(float f) {
 Dspine2Drafter::~Dspine2Drafter() {
     if (impl_ != nullptr) {
         if (impl_->blas != nullptr) cublasDestroy(impl_->blas);
-        if (impl_->graph != nullptr) cudaGraphExecDestroy(impl_->graph);
+        for (cudaGraphExec_t g : impl_->graphs)
+            if (g != nullptr) cudaGraphExecDestroy(g);
         for (cudaEvent_t ev : impl_->prof_ev)
             if (ev != nullptr) cudaEventDestroy(ev);
         for (auto& pair : impl_->qsa_ev)
@@ -369,6 +370,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     };
     using namespace kernels;
     using namespace dspine2;
+    const int steps = std::clamp(in.steps > 0 ? in.steps : 7, 1, 7);   // tail steps the window can verify
     const bool prof = in.slots == 1 && im.prof_ev[22] != nullptr &&
                       (im.prof_n == 0 || im.prof_n == 16 || (im.prof_n > 0 && (im.prof_n & 63) == 0));
     ++im.prof_n;
@@ -549,8 +551,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         mark(20);
         d2_topk_vocab(im.logits7, im.cand, 7, V, dspine2::kPass1Keep, s);
         mark(21);
-        // 4. the tail walk
-        for (int step = 0; step < 7 && ok; ++step) {
+        // 4. the tail walk (only the steps the next window can carry)
+        for (int step = 0; step < steps && ok; ++step) {
             if (step == 0) cudaMemcpyAsync(im.cur_tok, atok, 4, cudaMemcpyDeviceToDevice, s);
             native_embed()->gather_dev(im.cur_tok, 1, im.e_f32, s);
             d2_to_bf16(im.e_f32, im.e_bf, H, s);
@@ -618,33 +620,35 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     return ok;
     };
 
-    // The whole step has a fixed shape for a lone slot with an i8p head (no host syncs in the tail), so capture it
-    // once and replay; skip the graph on profiled passes (1, 16, every 64th) so log_prof() records stage timings.
-    const bool can_graph = !prof && im.graphs && im.head->i8p() != nullptr && in.slots == 1;
+    // Each tail step count has a fixed shape for a lone slot with an i8p head (no host syncs in the tail), so capture
+    // one graph per count on first use and replay; skip the graph on profiled passes (1, 16, every 64th) so log_prof()
+    // records stage timings.
+    const bool can_graph = !prof && im.graphs_ok && im.head->i8p() != nullptr && in.slots == 1;
     if (can_graph) {
-        if (im.graph == nullptr) {
+        cudaGraphExec_t& gexec = im.graphs[steps - 1];
+        if (gexec == nullptr) {
             cudaGraph_t g = nullptr;
             bool cok = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess;
             if (cok) {
                 (void) body();
                 cok = cudaStreamEndCapture(s, &g) == cudaSuccess &&
-                      cudaGraphInstantiateWithFlags(&im.graph, g, 0) == cudaSuccess;
+                      cudaGraphInstantiateWithFlags(&gexec, g, 0) == cudaSuccess;
             }
             if (g != nullptr) cudaGraphDestroy(g);
             if (!cok) {
                 (void) cudaGetLastError();
-                if (im.graph != nullptr) {
-                    cudaGraphExecDestroy(im.graph);
-                    im.graph = nullptr;
+                if (gexec != nullptr) {
+                    cudaGraphExecDestroy(gexec);
+                    gexec = nullptr;
                 }
-                im.graphs = false;
+                im.graphs_ok = false;
                 basalt::log::warn("basalt dspine2",
                                   "the draft step's graph failed to capture; it launches its kernels one by one");
             }
         }
-        if (im.graph != nullptr && cudaGraphLaunch(im.graph, s) == cudaSuccess) return true;
+        if (gexec != nullptr && cudaGraphLaunch(gexec, s) == cudaSuccess) return true;
         (void) cudaGetLastError();
-        im.graphs = false;
+        im.graphs_ok = false;
     }
     if (!body()) {
         err = "dspine2: a draft GEMM failed on the device";

@@ -47,8 +47,10 @@ inline constexpr int kBlock = 8, kProposals = 7, kConvKernel = 2, kConvGroup = 1
 inline constexpr int kQspCoreK = 8192, kQspClusters = 1024, kQspCap = 256, kQspTop = 2, kQspTranslator = 384;
 inline constexpr int kQspSpine = 512, kQspHeads = 8, kTailInter = 2048, kTailHeads = 16, kKSel = 2048, kWLoc = 512;
 inline constexpr int kPass1Topk = 1024, kAuxRank = 512, kCtxRank = 512;
-/// Tail rescore width. The pack still records pass1_topk_cand = kPass1Topk.
-inline constexpr int kPass1Keep = 128;
+/// Tail rescore width: pass 1 already scores the full vocabulary for the block's rows, so every candidate it keeps is
+/// free to rescore (the tail reads two weight rows per candidate: 1024 costs ~0.05 ms over 128 and keeps the reference's
+/// own 1024-candidate coverage, which the block-row hidden's top-128 alone does not reach).
+inline constexpr int kPass1Keep = kPass1Topk;
 
 /// 16-way softmax mass of the argmax among `k` candidate logits (the greedy pick's draft confidence).
 inline float pass1_conf16(const float* scores, int k) {
@@ -255,6 +257,7 @@ struct Dspine2Inputs {
     // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax.
     const basalt::kernels::Dspine2SampleParams* sample = nullptr;
     float* cand_scores = nullptr;  ///< [slots][7][kPass1Keep] the tail's dense candidate logits, for draft confidence
+    int steps = kProposals;        ///< tail steps (= proposal tokens) to run, 1..7; the window asks for as many as it can verify
 };
 
 class Dspine2Drafter {
