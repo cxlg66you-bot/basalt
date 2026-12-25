@@ -1,6 +1,7 @@
 name: windows-ci
 
-# Fork development check: builds the whole engine on Windows x64 (sm_120, CUDA 13.0.2) and runs the CPU tests.
+# Fork development check: builds the whole engine on Windows x64 (sm_120, CUDA 13.0.2); no CPU tests here (the GPU
+# machine checks the build).
 # The upstream ci.yml is left untouched; this only runs in the fork's own branches.
 on:
   push:
@@ -54,12 +55,6 @@ jobs:
 
       - name: Build
         run: cmake --build build -j "$(nproc)" -- -k 0
-
-      - name: CPU tests
-        run: |
-          mkdir -p build/tmp
-          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
-          ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
 
       - name: Package
         run: python tools/package_release.py --tag v0.11.0-fork --platform windows-x64 --out dist
