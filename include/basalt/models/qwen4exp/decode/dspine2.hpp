@@ -257,7 +257,7 @@ struct Dspine2Inputs {
     // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax.
     const basalt::kernels::Dspine2SampleParams* sample = nullptr;
     float* cand_scores = nullptr;  ///< [slots][7][kPass1Keep] the tail's dense candidate logits, for draft confidence
-    int steps = kProposals;        ///< tail steps (= proposal tokens) to run, 1..7; the window asks for as many as it can verify
+    int steps = dspine2::kProposals;  ///< tail steps (= proposal tokens) to run, 1..7; the window asks for as many as it can verify
 };
 
 class Dspine2Drafter {
