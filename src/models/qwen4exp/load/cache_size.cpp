@@ -180,7 +180,10 @@ int cache_size(Context& context) {
                                                                       g.n_embd, std::max(o.batch, 1), draft_form, n_vocab) : 0) +
             ((o.serve && *context.dm_on && native_head.loaded())
                  ? (int64_t) basalt::core::DmtpDrafter::bind_bytes(*context.dmtp_config, context.srcs->mtp_draft_vocab, g.n_embd,
-                                                                   head_form, n_vocab) : 0);
+                                                                   head_form, n_vocab) : 0) +
+            ((o.serve && *context.ds_on && context.dspine2 != nullptr && native_head.loaded())
+                 ? (int64_t) basalt::core::Dspine2Drafter::bind_bytes(context.dspine2->config(), context.srcs->mtp_draft_vocab,
+                                                                      g.n_embd, std::max(o.batch, 1), head_form, n_vocab) : 0);
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         LateAsk la;

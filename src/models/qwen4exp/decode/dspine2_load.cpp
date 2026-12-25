@@ -558,12 +558,12 @@ uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& voc
                                     const NativeHead::Form& head, int64_t n_vocab) {
     (void) c;
     (void) vocab;
-    (void) n_embd;
     (void) sessions;
     (void) head;
-    (void) n_vocab;
-    // bind's allocations come out of plan_bytes' fixed part; the binding itself adds nothing beyond it.
-    return 0;
+    // bind's own allocations come out of plan_bytes' fixed part; plus the full Q8_0 copy of the target embedding table
+    // that map_full_device places in VRAM (the bridge mixes 512 dynamic rows a sender a hop, read over PCIe otherwise).
+    const uint64_t row = (uint64_t) n_embd + (uint64_t) (n_embd / 32) * 2;
+    return n_embd > 0 && n_vocab > 0 ? row * (uint64_t) n_vocab : 0;
 }
 
 bool Dspine2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g,

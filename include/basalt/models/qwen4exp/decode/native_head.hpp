@@ -101,6 +101,10 @@ public:
                              uint16_t* out_bf16, float p_min, void* stream) const;
     /// One row for a host token id.
     void gather_one(int64_t token, float* out, void* stream) const;
+    /// Places a full device copy of the table (bytes()) in VRAM when it fits: the gathers then read it instead of the
+    /// mapped host table (the block drafter's bridge mixes 512 dynamic rows a sender a hop). Returns whether active;
+    /// a table already in VRAM or one that does not fit keeps the mapped path.
+    bool map_full_device() const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
     /// Rows with a VRAM copy (0: none), and its bytes.
@@ -113,6 +117,8 @@ private:
     const void* dev_ = nullptr;
     void* hot_ = nullptr;
     int hot_device_ = -1;   ///< the device that holds hot_; the other devices read every row from the mapped table
+    mutable void* full_ = nullptr;   ///< map_full_device: the whole table on full_device_, when it was placed
+    mutable int full_device_ = -1;
     int64_t n_hot_ = 0;
     uint64_t bytes_ = 0;
     size_t row_ = 0;

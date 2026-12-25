@@ -107,6 +107,7 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     const NativeEmbed* emb = native_embed();
     if (emb == nullptr) { err = "dspine2: the target's embedding is not the native table"; return false; }
     if (impl_ != nullptr) return true;
+    emb->map_full_device();   // the bridge's dynamic gathers and the tail's token rows read VRAM, not the PCIe table
     Impl* im = new Impl();
     impl_ = im;
     im->head = head;
@@ -325,9 +326,11 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     auto gemm_i8_multi = [&](const uint16_t* x, int rows, int k, const kernels::I8RowMat* mats, uint16_t* const* outs,
                              int nm) -> bool {
         kernels::d2_bf16_to_q8_1(x, im.xq, k, rows, s);
-        if (rows <= 3) kernels::native_i8row_mmvq_multi(mats, nm, im.xq, k, rows, s);
-        else kernels::native_i8row_mmvq_tiles_multi(mats, nm, im.xq, k, rows, s);
-        for (int m = 0; m < nm; ++m) kernels::d2_to_bf16(mats[m].y, outs[m], (int64_t) rows * mats[m].n_out, s);
+        // the kernels round their f32 result straight into the bf16 destination: no conversion launch a matrix
+        kernels::I8RowMat bm[3] = {};
+        for (int m = 0; m < nm; ++m) bm[m] = {mats[m].w, reinterpret_cast<float*>(outs[m]), mats[m].n_out};
+        if (rows <= 3) kernels::native_i8row_mmvq_multi_bf16(bm, nm, im.xq, k, rows, s);
+        else kernels::native_i8row_mmvq_tiles_multi_bf16(bm, nm, im.xq, k, rows, s);
         return true;
     };
     auto gemm = [&](const uint16_t* x, const int8_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
@@ -546,10 +549,10 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
         }
         if (!ok) break;
-        // 3. pass-1 top-k over the full vocabulary
-        head_logits(im.hn, 7, im.logits7);
+        // 3. pass-1 top-k over the full vocabulary, only the rows the tail will use (steps <= 7)
+        head_logits(im.hn, steps, im.logits7);
         mark(20);
-        d2_topk_vocab(im.logits7, im.cand, 7, V, dspine2::kPass1Keep, s);
+        d2_topk_vocab(im.logits7, im.cand, steps, V, dspine2::kPass1Keep, s);
         mark(21);
         // 4. the tail walk (only the steps the next window can carry)
         for (int step = 0; step < steps && ok; ++step) {

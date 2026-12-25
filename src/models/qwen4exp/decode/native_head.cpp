@@ -249,6 +249,7 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    if (full_) cudaFree(full_);
     if (hot_) cudaFree(hot_);
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
@@ -336,9 +337,48 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
     }
 }
 
+bool NativeEmbed::map_full_device() const {
+    if (bytes_ == 0 || host_ == nullptr) return false;   // already in VRAM (the fallback below) or nothing loaded
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (full_ != nullptr && full_device_ == dev) return true;
+    if (full_ != nullptr) {   // another device's copy
+        cudaFree(full_);
+        full_ = nullptr;
+        full_device_ = -1;
+        cudaGetLastError();
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    // Keep headroom for the next windows' graphs and buffers: a copy that leaves < 256 MiB free is not taken.
+    if ((uint64_t) free_b < bytes_ + (256ull << 20)) return false;
+    void* p = nullptr;
+    if (cudaMalloc(&p, (size_t) bytes_) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (cudaMemcpy(p, host_, (size_t) bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(p);
+        return false;
+    }
+    full_ = p;
+    full_device_ = dev;
+    basalt::log::info("basalt", "native embedding: %llu MiB copied to VRAM (gathers read it instead of the mapped table)",
+                      (unsigned long long) (bytes_ >> 20));
+    return true;
+}
+
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
     int dev = 0;
     cudaGetDevice(&dev);
+    if (full_ != nullptr && dev == full_device_) {
+        basalt::kernels::iq_embed_rows(type_, full_, row_, tokens, n_tok, n_embd_, out, stream, nullptr, 0);
+        return;
+    }
     const bool hot = dev == hot_device_;
     basalt::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream, hot ? hot_ : nullptr,
                                    hot ? n_hot_ : 0);
@@ -348,6 +388,11 @@ void NativeEmbed::gather_weighted_add(const int32_t* tokens, const uint16_t* p_b
                                       uint16_t* out_bf16, float p_min, void* stream) const {
     int dev = 0;
     cudaGetDevice(&dev);
+    if (full_ != nullptr && dev == full_device_) {
+        basalt::kernels::iq_embed_weighted_add(type_, full_, row_, tokens, p_bf16, rows, k_dyn, n_embd_, out_bf16, stream,
+                                               nullptr, 0, p_min);
+        return;
+    }
     const bool hot = dev == hot_device_;
     basalt::kernels::iq_embed_weighted_add(type_, dev_, row_, tokens, p_bf16, rows, k_dyn, n_embd_, out_bf16, stream,
                                            hot ? hot_ : nullptr, hot ? n_hot_ : 0, p_min);
@@ -356,7 +401,8 @@ void NativeEmbed::gather_weighted_add(const int32_t* tokens, const uint16_t* p_b
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     int dev = 0;
     cudaGetDevice(&dev);
-    const uint8_t* table = (const uint8_t*) (token < n_hot_ && dev == hot_device_ ? hot_ : dev_);
+    const uint8_t* table = (const uint8_t*) (full_ != nullptr && dev == full_device_ ? full_
+                                                      : token < n_hot_ && dev == hot_device_ ? hot_ : dev_);
     basalt::kernels::iq_dequant_f32(type_, table + (size_t) token * row_, n_embd_, out, stream);
 }
 

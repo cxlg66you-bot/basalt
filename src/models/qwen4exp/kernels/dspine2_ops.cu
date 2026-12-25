@@ -1188,11 +1188,16 @@ __device__ __forceinline__ void warp_fwht256(float (&v)[8], int lane) {
 // Split-K prefix scan sharing every KV cell load across all 8 GQA query heads and all B<=7 rows of a KV head
 // (56x fewer KV cache reads than qsa_attn_k); warps 0..3 load K and 4..7 load V for 4 cells per batch.
 // partials layout: [M][2][kQsaSplits][8][B][258] = (mw, lw, ow[256]).
+// BT is the row count when known at compile time (7 for the block drafter): the per-row accumulators then stay in
+// registers and the row loops unroll; BT = 0 reads the runtime B (the accumulators spill to local memory there).
+template <int BT>
 __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const int32_t* sel, const int32_t* cnt,
-                                 float* partials, int B, int K_SEL) {
+                                 float* partials, int B_rt, int K_SEL) {
+    constexpr int BR = BT > 0 ? BT : 7;
+    const int B = BT > 0 ? BT : B_rt;
     __shared__ float sh_k[4][256];
     __shared__ float sh_v[4][256];
-    __shared__ uint16_t sh_q[8][7][256];
+    __shared__ uint16_t sh_q[8][BR][256];
     __shared__ int sh_valid[4];
     const int mk = blockIdx.x, sp = blockIdx.y;
     const int m = mk >> 1, kvh = mk & 1;
@@ -1221,9 +1226,9 @@ __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const
     const bool ps_pow2 = kv.page_size > 0 && (kv.page_size & (kv.page_size - 1)) == 0;
     const int ps_shift = __ffs(kv.page_size) - 1;
     const int ps_mask = kv.page_size - 1;
-    float mw[7], lw[7], ow[7][8];
+    float mw[BR], lw[BR], ow[BR][8];
 #pragma unroll
-    for (int s = 0; s < 7; ++s) {
+    for (int s = 0; s < BR; ++s) {
         mw[s] = -1.0e30f;
         lw[s] = 0.0f;
 #pragma unroll
@@ -1264,7 +1269,9 @@ __global__ void qsa_attn_split_k(const uint16_t* q_grp, Dspine2KvCache kv, const
                 kv_r[i] = sh_k[c][lane + i * 32];
                 vv_r[i] = sh_v[c][lane + i * 32];
             }
-            for (int s = 0; s < B; ++s) {
+#pragma unroll
+            for (int s = 0; s < BR; ++s) {
+                if (BT == 0 && s >= B) continue;
                 float psum = 0.0f;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) psum += bf2f(sh_q[warp][s][lane + i * 32]) * kv_r[i];
@@ -1357,8 +1364,11 @@ void d2_qsa_attn(const uint16_t* q_grp, const uint16_t* k_blk, const uint16_t* v
                  const Dspine2KvCache& kv, const int32_t* sel, const int32_t* cnt, const float* sink,
                  uint16_t* ao_heads, float* stats, int M, int B, int k_sel, void* stream, float* partials) {
     if (partials != nullptr && B <= 7) {
-        qsa_attn_split_k<<<dim3((unsigned) (2 * M), kQsaSplits), 256, 0, (cudaStream_t) stream>>>(
-            q_grp, kv, sel, cnt, partials, B, k_sel);
+        const dim3 grid((unsigned) (2 * M), kQsaSplits);
+        if (B == 7)   // compile-time row count: the row accumulators stay in registers
+            qsa_attn_split_k<7><<<grid, 256, 0, (cudaStream_t) stream>>>(q_grp, kv, sel, cnt, partials, 7, k_sel);
+        else
+            qsa_attn_split_k<0><<<grid, 256, 0, (cudaStream_t) stream>>>(q_grp, kv, sel, cnt, partials, B, k_sel);
         qsa_attn_merge_k<<<dim3((unsigned) (M * B), 16), 256, 0, (cudaStream_t) stream>>>(
             q_grp, k_blk, v_blk, q_raw, partials, sink, ao_heads, stats, B, kv.rot);
         return;

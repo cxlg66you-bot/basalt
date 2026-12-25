@@ -105,7 +105,9 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
+// BF16: the outputs p.y are bf16 rows (uint16_t*) rounded once from the f32 value (the same bits as a separate
+// f32 -> bf16 conversion), so a projection's consumer reads it without a conversion launch.
+template<int CT, int CG, int RW, int MT, class W, bool BF16 = false>   // W: Q8Planes or Q8PlanesSegs
 __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
@@ -228,8 +230,14 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
             const int row = row0 + 16 * (MT * rt + mi) + g + 8 * (q >> 1), col = 8 * CT * ch + 8 * ct + 2 * t + (q & 1);
             if (row < p.n_out && col < nc) {
                 const float v = __fadd_rn(__fadd_rn(acc[0][mi][ct][q], acc[1][mi][ct][q]), __fadd_rn(acc[2][mi][ct][q], acc[3][mi][ct][q]));
-                p.y[(size_t) (c0 + col) * p.n_out + row] =
-                    w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+                const float val = w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+                if constexpr (BF16) {
+                    const uint32_t u = __float_as_uint(val);
+                    reinterpret_cast<uint16_t*>(p.y)[(size_t) (c0 + col) * p.n_out + row] =
+                        (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                } else {
+                    p.y[(size_t) (c0 + col) * p.n_out + row] = val;
+                }
             }
         }
 #elif defined(__CUDA_ARCH__)
@@ -304,7 +312,9 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 }
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
-template<int NC, bool SW = false>
+// BF16: m.y[k] holds a bf16 destination (uint16_t* cast), rounded once from the f32 value (the same bits as a
+// separate f32 -> bf16 conversion), so no conversion launch follows the projection.
+template<int NC, bool SW = false, bool BF16 = false>
 // x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
 __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
                                                                 const float* up) {
@@ -384,34 +394,56 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
         const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 1));
         const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
-        if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
+        if (valid && lane == 0) {
+            const float v = __fmul_rn(__fadd_rn(s01, s23), sc);
+            if constexpr (BF16) {
+                const uint32_t u = __float_as_uint(v);
+                reinterpret_cast<uint16_t*>(m.y[k])[(size_t) c * n_out + row] =
+                    (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            } else {
+                m.y[k][(size_t) c * n_out + row] = v;
+            }
+        }
     }
 }
 
 template<int CT, int CG, int RW, int MT, class W>
-void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap,
+                         bool bf16 = false) {
+    static std::atomic<bool> raised_f[64], raised_b[64];   // the shared-memory opt-in is per device and variant
     int dev = 0;
     cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
+    constexpr int COLS = 8 * CT * CG;
+    if (bf16) {
+        if (!raised_b[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W, true>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
+                throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
+            raised_b[dev].store(true, std::memory_order_release);
+        }
+        launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W, true>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)),
+                   dim3(32 * CG * RW / MT), kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+        return;
+    }
+    if (!raised_f[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
             throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
-        raised[dev].store(true, std::memory_order_release);
+        raised_f[dev].store(true, std::memory_order_release);
     }
-    constexpr int COLS = 8 * CT * CG;
     launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
 }
 
 // past 8 columns: 32 x 16 up to 16, else the blocks of `shape` (launch_q8p_chain's)
 template<class W>
-void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
-    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, tiles, n_in, ncols, s, softcap);
-    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
-    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, tiles, n_in, ncols, s, softcap);
-    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, tiles, n_in, ncols, s, softcap);
+void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, int n_in, int ncols, cudaStream_t s, float softcap,
+                           bool bf16 = false) {
+    if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, tiles, n_in, ncols, s, softcap, bf16);
+    else if (shape == 0) launch_q8p_chain_as<2, 4, 8, 2>(w, a, tiles, n_in, ncols, s, softcap, bf16);
+    else if (shape == 1) launch_q8p_chain_as<2, 4, 4, 2>(w, a, tiles, n_in, ncols, s, softcap, bf16);
+    else if (shape == 2) launch_q8p_chain_as<2, 2, 4, 2>(w, a, tiles, n_in, ncols, s, softcap, bf16);
+    else launch_q8p_chain_as<2, 4, 2, 1>(w, a, tiles, n_in, ncols, s, softcap, bf16);
 }
 
 // The card's SMs, once per device
@@ -434,8 +466,8 @@ int sm_count() {
 // rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
 // kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
-                      int ncols, cudaStream_t s, float softcap, bool tiles = false) {
-    const bool gemv = ncols <= 3 && !tiles;
+                      int ncols, cudaStream_t s, float softcap, bool tiles = false, bool bf16 = false) {
+    const bool gemv = ncols <= 3 && !tiles && !bf16;   // bf16 outputs come from the tile kernel's store
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
@@ -472,11 +504,11 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
     } else if (ncols <= 8) {
-        launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
+        launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap, bf16);
     } else if (one) {
-        launch_q8p_chain_wide(w[0], a, shape, end, n_in, ncols, s, softcap);
+        launch_q8p_chain_wide(w[0], a, shape, end, n_in, ncols, s, softcap, bf16);
     } else {
-        launch_q8p_chain_wide(ws, a, shape, end, n_in, ncols, s, softcap);
+        launch_q8p_chain_wide(ws, a, shape, end, n_in, ncols, s, softcap, bf16);
     }
 }
 

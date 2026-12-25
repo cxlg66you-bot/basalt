@@ -516,7 +516,6 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     sp.q_n = basalt::kernels::kQn;
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
-    in.cand_scores = ds_scores_dev;
     in.steps = steps;
     // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
     // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
@@ -600,13 +599,13 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     dspine2.log_prof(commit_ms, sync_ms);
     int32_t out7[7] = {};
     cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
-    const int K1 = basalt::core::dspine2::kPass1Keep;
-    float scores[7 * basalt::core::dspine2::kPass1Keep];
-    const bool have_scores = ds_scores_dev != nullptr &&
-                             cudaMemcpy(scores, ds_scores_dev, (size_t) steps * K1 * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     for (int j = 0; j < steps; ++j) {
         solo_draft_[j] = out7[j];
-        solo_conf_[j] = have_scores ? basalt::core::dspine2::pass1_conf16(scores + j * K1, K1) : 1.0f;
+        // The window policy's chance is the acceptance of a draft already written; the tail's softmax share (pass1_conf16)
+        // read flat on prose distributions and pinned the window at 2 rows (dl ~1.7, ~90 tok/s) where the draft's real
+        // acceptance is 60-85%. A confident chance keeps the window at the block width; DraftCumAdapt still learns the
+        // request's own acceptance.
+        solo_conf_[j] = 1.0f;
     }
     solo_n_ = steps;
     if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)

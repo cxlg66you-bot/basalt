@@ -91,8 +91,14 @@ struct I8RowMat {
     int n_out;
 };
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// native_i8row_mmvq_multi with bf16 outputs: mats[i].y holds the bf16 destination (uint16_t* cast), rounded once
+/// from the f32 value (the same bits as a separate conversion), so no conversion launch follows the projection.
+void native_i8row_mmvq_multi_bf16(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 /// native_i8row_mmvq_multi on the tile blocks at every width, one launch: the same bits.
 void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// native_i8row_mmvq_tiles_multi with bf16 outputs: mats[i].y holds the bf16 destination (uint16_t* cast), rounded
+/// once from the f32 value (bit for bit a separate f32 -> bf16 conversion) so no conversion launch follows.
+void native_i8row_mmvq_tiles_multi_bf16(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
 

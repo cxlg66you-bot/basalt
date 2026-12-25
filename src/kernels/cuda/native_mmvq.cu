@@ -530,6 +530,44 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     launch_check();
 }
 
+void native_i8row_mmvq_multi_bf16(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_multi_bf16 takes 1 to 3 matrices");
+    validate_planes_shape(n_in, ncols, 32);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    if (ncols > 3) {
+        native_i8row_mmvq_tiles_multi_bf16(mats, n, x_q8_1, n_in, ncols, stream);
+        return;
+    }
+    if (n_in % 512 != 0) {   // the tile kernel takes any n_in % 256 (the q8p chain); its bf16 store matches
+        native_i8row_mmvq_tiles_multi_bf16(mats, n, x_q8_1, n_in, ncols, stream);
+        return;
+    }
+    I8Mats m{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int k = i < n ? i : n - 1;
+        validate_pointer(mats[k].w);
+        validate_pointer(mats[k].y);
+        if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        if (i < n) end += (mats[k].n_out + 3) / 4;
+        m.w[i] = static_cast<const int8_t*>(mats[k].w);
+        m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(mats[k].n_out) * n_in);
+        m.y[i] = mats[k].y;   // holds the bf16 destination (cast)
+        m.n_out[i] = mats[k].n_out;
+        m.end[i] = end;
+    }
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+    case 1: launch_pdl(native_i8row_gemv_kernel<1, false, true>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    case 2: launch_pdl(native_i8row_gemv_kernel<2, false, true>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    default: launch_pdl(native_i8row_gemv_kernel<3, false, true>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
+    }
+    launch_check();
+}
+
 bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights) {
     return ncols >= 1 && ncols <= 3 && n_in % 512 == 0 && n_in <= 8192 && ((uintptr_t) weights & 15) == 0;
 }
@@ -608,6 +646,31 @@ void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8
         y[i] = mats[i].y;
     }
     launch_q8p_chain(w, row0, n_out, xs, y, n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f, true);
+    launch_check();
+}
+
+void native_i8row_mmvq_tiles_multi_bf16(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_tiles_multi_bf16 takes 1 to 3 matrices");
+    validate_planes_shape(n_in, ncols, 32);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    Q8Planes w[3] = {};
+    int row0[3] = {}, n_out[3] = {};
+    const Q81Block* xs[3] = {};
+    float* y[3] = {};   // holds the bf16 output destination (uint16_t*)
+    for (int i = 0; i < n; ++i) {
+        validate_pointer(mats[i].w);
+        validate_pointer(mats[i].y);
+        if (mats[i].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[i].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        const auto* codes = static_cast<const int8_t*>(mats[i].w);
+        w[i] = {codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(mats[i].n_out) * n_in)};
+        row0[i] = 0;
+        n_out[i] = mats[i].n_out;
+        xs[i] = static_cast<const Q81Block*>(x_q8_1);
+        y[i] = mats[i].y;
+    }
+    launch_q8p_chain(w, row0, n_out, xs, y, n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f, true, true);
     launch_check();
 }
 
