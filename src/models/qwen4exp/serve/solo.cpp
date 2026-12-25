@@ -479,19 +479,14 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     if (!dspine2.on()) return {Status::NotImplemented, "qwen4exp: the dspine2 drafter is not loaded"};
     if (ds_last_pos != pos - 1 || ds_keep_row < 0) return {};
     const int steps = std::clamp(n > 0 ? n : basalt::core::dspine2::kProposals, 1, basalt::core::dspine2::kProposals);
-    // solo_kept deferred the GPU commit graph; flush and order so st.gdn_state includes the kept window's tokens.
-    // On single GPU, wait on the stream instead of stalling the host before launching the drafter.
-    const auto t_c0 = std::chrono::steady_clock::now();
-    if (!multi_gpu && !tp.active) {
-        if (!ver.commit_flush(e)) return {Status::Error, e};
-        ver.order_after_commit(false);
-    } else if (!ver.wait_commit(e)) {
-        return {Status::Error, e};
+    if (ds_pending_) {
+        if (const Result t = ds_take(); !t.ok()) return t;
     }
-    const double commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
     const cudaStream_t s = ver.stream();
     const auto& st = solo_bound_ ? *solo_bound_ : ss;
     const int H = 2048;
+    // Taps, the GDN boundary ring and the curated QSA selection are verify outputs: they can go out while the
+    // commit graph writes GDN state and streamed KV. Resolve and the draft itself wait for that commit.
     int32_t tok = anchor, apos = (int32_t) pos, cnt = (int32_t) std::min<int64_t>(pos, 2048), zero = 0;
     uint8_t vp = 1;
     cudaMemcpyAsync(ds_anc_tok_dev, &tok, 4, cudaMemcpyHostToDevice, s);
@@ -513,6 +508,18 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
         }
     }
     cudaMemcpyAsync(ds_bndvalid_dev, bv, 3, cudaMemcpyHostToDevice, s);
+    basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,
+                                   (int) pos, 512, 2048, ds_qsa_cur_dev, s);
+    // solo_kept deferred the GPU commit graph; flush and order so st.gdn_state includes the kept window's tokens.
+    // On single GPU, wait on the stream instead of stalling the host before launching the drafter.
+    const auto t_c0 = std::chrono::steady_clock::now();
+    if (!multi_gpu && !tp.active) {
+        if (!ver.commit_flush(e)) return {Status::Error, e};
+        ver.order_after_commit(false);
+    } else if (!ver.wait_commit(e)) {
+        return {Status::Error, e};
+    }
+    ds_commit_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
     basalt::core::Dspine2Inputs in{};
     in.slots = 1;
     in.anc_tok = ds_anc_tok_dev;
@@ -541,10 +548,6 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
     in.steps = steps;
-    // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
-    // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
-    basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,
-                                   (int) pos, 512, 2048, ds_qsa_cur_dev, s);
     static const int kQsaLayers[5] = {23, 27, 31, 35, 39};
     for (int i = 0; i < 5; ++i) {
         const int l = kQsaLayers[i];
@@ -608,7 +611,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     in.gdn_state_head_stride = (int64_t) g.ssm_state_size * g.ssm_state_size;
     in.gdn_slot = ds_slot_dev;
     in.gdn_bnd_valid = ds_bndvalid_dev;
-    const auto t_d0 = std::chrono::steady_clock::now();
+    ds_t_d0_ = std::chrono::steady_clock::now();
     if (!dspine2.draft_greedy(in, ds_out_dev, s, e)) return {Status::Error, e};
     if (solo_hook_ != nullptr) (*solo_hook_)();
     rank_ahead();   // rank the next adapt round while the GPU runs the draft step
@@ -618,13 +621,30 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
+    if (ds_out_host_ == nullptr || ds_conf_host_ == nullptr ||
+        cudaMemcpyAsync(ds_out_host_, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemcpyAsync(ds_conf_host_, ds_conf_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        return {Status::Error, "dspine2: the draft copy failed"};
+    ds_pending_ = true;
+    ds_pending_steps_ = steps;
+    solo_n_ = steps;
+    if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)
+        solo_drawn_slot_ = solo_b_ >= 0 ? solo_b_ : 0;
+        solo_drawn_pos_ = pos;
+        solo_drawn_anchor_ = anchor;
+        solo_drawn_n_ = steps;
+    }
+    return {};
+}
+
+Result Engine::ds_take() {
+    if (!ds_pending_) return {};
+    const cudaStream_t s = ver.stream();
     if (cudaStreamSynchronize(s) != cudaSuccess) return {Status::Error, "dspine2: the draft stream failed"};
-    const double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
-    dspine2.log_prof(commit_ms, sync_ms);
-    int32_t out7[7] = {};
-    float conf7[7] = {};
-    cudaMemcpy(out7, ds_out_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(conf7, ds_conf_dev, (size_t) steps * 4, cudaMemcpyDeviceToHost);
+    ds_pending_ = false;
+    const double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ds_t_d0_).count();
+    dspine2.log_prof(ds_commit_ms_, sync_ms);
+    const int steps = ds_pending_steps_;
     // The window policy's chance: each draft's own confidence from the tail's pick kernel (the softmax probability of
     // the pick among the pass-1 candidates; for a drawn draft the draw's expected probability), mapped through the
     // calibration curve so easy spans widen to T=5..8 and hard ones narrow, as MTP's per-token probabilities do.
@@ -633,18 +653,12 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos, int n) {
     const float ds_conf_scale = (float) basalt::core::exp_flag("ds_conf_scale", 1.0);
     static const bool ds_conf_cal = basalt::core::exp_flag("ds_conf_cal", 1.0) != 0.0;
     for (int j = 0; j < steps; ++j) {
-        solo_draft_[j] = out7[j];
-        const float raw = conf7[j] > 0.0f ? conf7[j] : 0.75f;
+        solo_draft_[j] = ds_out_host_[j];
+        const float raw = ds_conf_host_[j] > 0.0f ? ds_conf_host_[j] : 0.75f;
         const float c = (ds_conf_cal ? ds_conf_calib(raw) : raw) * ds_conf_scale;
         solo_conf_[j] = ds_conf_flat > 0.0f ? ds_conf_flat : std::clamp(c, 0.0f, 1.0f);
     }
     solo_n_ = steps;
-    if (sp.drawn && steps > 0) {   // the next window's sampler verifies these drafts against q (solo_window)
-        solo_drawn_slot_ = solo_b_ >= 0 ? solo_b_ : 0;
-        solo_drawn_pos_ = pos;
-        solo_drawn_anchor_ = anchor;
-        solo_drawn_n_ = steps;
-    }
     return {};
 }
 
@@ -693,6 +707,12 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
 }
 
 Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
+    if (ds_pending_) {
+        if (const Result t = ds_take(); !t.ok()) {
+            n = 0;
+            return t;
+        }
+    }
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);

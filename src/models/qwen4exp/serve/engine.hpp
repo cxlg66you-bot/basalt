@@ -300,6 +300,12 @@ private:
     float* ds_q_p_dev{};      ///< [7][kQn] their proposal probabilities
     float* ds_conf_dev{};     ///< [7] the tail's per-draft confidence (the window policy's chance)
     uint8_t* ds_zero_valid_dev{};
+    int32_t* ds_out_host_{};  ///< pinned [7] the draft tokens, copied while the tokens go out
+    float* ds_conf_host_{};   ///< pinned [7] the draft confidences
+    bool ds_pending_ = false; ///< draft launched; solo_draft_end waits and reads the pinned rows
+    int ds_pending_steps_ = 0;
+    double ds_commit_ms_ = 0;
+    std::chrono::steady_clock::time_point ds_t_d0_{};
     int64_t ds_last_pos = -2;
     int ds_keep_row = -1;
     int ds_filled = 0;
@@ -741,6 +747,7 @@ private:
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dspine2(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result ds_take();   ///< wait the launched DSpine2 draft and fill solo_draft_/solo_conf_
     void ds_capture_commit(int keep);
     void ds_ring_reset(cudaStream_t s);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);

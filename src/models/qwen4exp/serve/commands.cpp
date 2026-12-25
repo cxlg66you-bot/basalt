@@ -204,6 +204,8 @@ Engine::~Engine() {
         (void) cudaDeviceSynchronize();
     }
     if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
+    if (ds_out_host_ != nullptr) { cudaFreeHost(ds_out_host_); ds_out_host_ = nullptr; }
+    if (ds_conf_host_ != nullptr) { cudaFreeHost(ds_conf_host_); ds_conf_host_ = nullptr; }
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);

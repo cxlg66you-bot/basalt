@@ -301,7 +301,9 @@ int Engine::init_verify() {
             cudaMalloc((void**) &ds_q_ids_dev, (size_t) 7 * basalt::kernels::kQn * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_q_p_dev, (size_t) 7 * basalt::kernels::kQn * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_conf_dev, 7 * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ds_zero_valid_dev, 1) != cudaSuccess) {
+            cudaMalloc((void**) &ds_zero_valid_dev, 1) != cudaSuccess ||
+            cudaHostAlloc((void**) &ds_out_host_, 7 * 4, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &ds_conf_host_, 7 * 4, cudaHostAllocDefault) != cudaSuccess) {
             basalt::log::error("basalt serve", "dspine2: the capture buffers failed");
             return 1;
         }

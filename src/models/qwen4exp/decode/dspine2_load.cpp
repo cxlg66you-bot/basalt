@@ -722,13 +722,14 @@ uint64_t Dspine2Drafter::plan_bytes(const Dspine2Config& c, const ModelGeometry&
     (void) head_bytes;
     // The section is converted at load to packed NVFP4/raw tables (packed_bytes: 342.4 MiB, not the raw BF16 section's
     // 1161 MiB).  Beside them bind holds: emb_core [8192][2048] bf16 (32 MiB), the draft scratch (16.6 MiB), the small
-    // tables and the pass-1 screen scratch (<0.1 MiB), the split-K workspace (capped at 8 MiB here; the plan's shapes
-    // need ~3 MiB), and the bind-time gather buffer (2048 rows of f32, 16 MiB, freed once emb_core is packed).
+    // tables and the pass-1 screen scratch (<0.1 MiB), two split-K workspaces (main and side stream; each capped at
+    // 8 MiB here; the plan's shapes need ~3 MiB), and the bind-time gather buffer (2048 rows of f32, 16 MiB, freed
+    // once emb_core is packed).
     constexpr uint64_t kSmallBytes = 20480 + 60 + 32768 + 1568 + 3136 + 32804 + 4;
     constexpr uint64_t kGatherBytes = (uint64_t) 2048 * dspine2::kHidden * 4;
     constexpr uint64_t kWorkspaceBytes = 8ull << 20;
     return packed_bytes(c) + (uint64_t) dspine2::kQspCoreK * dspine2::kHidden * 2 + dspine2::kDraftScratchBytes +
-           kSmallBytes + kGatherBytes + kWorkspaceBytes;
+           kSmallBytes + kGatherBytes + 2 * kWorkspaceBytes;
 }
 
 uint64_t Dspine2Drafter::bind_bytes(const Dspine2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,

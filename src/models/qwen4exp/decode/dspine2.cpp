@@ -61,8 +61,11 @@ struct Dspine2Drafter::Impl {
     uint8_t* vhead_scratch = nullptr;   ///< i8p_vhead_scratch_bytes(): the pass-1 screened head's histogram
     int32_t* vhead_keep = nullptr;      ///< [1] the pass-1 shortlist length (kPass1Keep)
     kernels::wgemm::Workspace ws{};   ///< the window products' split-K scratch (sized at bind over the calls the draft makes)
+    kernels::wgemm::Workspace ws_side{};   ///< the side stream's own split-K scratch (a product in flight cannot share tickets)
     void* xq = nullptr;
     void* key = nullptr;
+    cudaStream_t side = nullptr;       ///< GDN / hop-state / pass-1 beside the main draft stream; null: serial
+    cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cudaEvent_t prof_ev[23] = {};
     cudaEvent_t qsa_ev[5][2] = {};
     cudaEvent_t gdn_ev[3][2] = {};
@@ -86,6 +89,9 @@ uint16_t host_bf(float f) {
 Dspine2Drafter::~Dspine2Drafter() {
     if (impl_ != nullptr) {
         if (impl_->blas != nullptr) cublasDestroy(impl_->blas);
+        if (impl_->side != nullptr) cudaStreamDestroy(impl_->side);
+        if (impl_->ev_fork != nullptr) cudaEventDestroy(impl_->ev_fork);
+        if (impl_->ev_join != nullptr) cudaEventDestroy(impl_->ev_join);
         for (cudaGraphExec_t g : impl_->graphs)
             if (g != nullptr) cudaGraphExecDestroy(g);
         for (cudaEvent_t ev : impl_->prof_ev)
@@ -378,10 +384,26 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         need(1, 5 * H, {512}, SB);                      // aux_down
         need(1, 2 * H, {2048}, SB);                     // mtp_eh
         need(1, 2 * H, {3072}, SB);                     // slot_init_down
-        im->ws.partial_floats = need_p;
-        im->ws.tickets_n = need_t;
-        if (need_p > 0 && (im->ws.partial = (float*) alloc(need_p * 4)) == nullptr) return false;
-        if (need_t > 0 && (im->ws.tickets = (int32_t*) alloc(need_t * 4)) == nullptr) return false;
+        im->ws.partial_floats = im->ws_side.partial_floats = need_p;
+        im->ws.tickets_n = im->ws_side.tickets_n = need_t;
+        if (need_p > 0 && ((im->ws.partial = (float*) alloc(need_p * 4)) == nullptr ||
+                           (im->ws_side.partial = (float*) alloc(need_p * 4)) == nullptr))
+            return false;
+        if (need_t > 0 && ((im->ws.tickets = (int32_t*) alloc(need_t * 4)) == nullptr ||
+                           (im->ws_side.tickets = (int32_t*) alloc(need_t * 4)) == nullptr))
+            return false;
+        if (need_t > 0) {
+            cudaMemset(im->ws.tickets, 0, need_t * 4);
+            cudaMemset(im->ws_side.tickets, 0, need_t * 4);
+        }
+    }
+    if (cudaStreamCreateWithFlags(&im->side, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&im->ev_fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&im->ev_join, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (im->side != nullptr) { cudaStreamDestroy(im->side); im->side = nullptr; }
+        if (im->ev_fork != nullptr) { cudaEventDestroy(im->ev_fork); im->ev_fork = nullptr; }
+        if (im->ev_join != nullptr) { cudaEventDestroy(im->ev_join); im->ev_join = nullptr; }
     }
     for (cudaEvent_t& ev : im->prof_ev)
         if (cudaEventCreate(&ev) != cudaSuccess) { ev = nullptr; break; }
@@ -401,6 +423,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     const float eps = c_.eps;
     const uint16_t* w = nullptr;
     (void) w;
+    cudaStream_t gs = s;                       ///< the stream the gemm lambdas launch on (main, or the side while forked)
+    kernels::wgemm::Workspace* gws = &im.ws;   ///< that stream's split-K scratch
     // BF16 matrices (the checkpoint's gate_up / read_up / innov_up keep k = 128 / 384): the window product kernel, no
     // cuBLAS handle round trip
     auto gemm_bw = [&](const uint16_t* x, const uint16_t* wt, uint16_t* y, int rows, int k, int n) -> bool {
@@ -413,17 +437,17 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         c.m[0].rows = n;
         c.m[0].y16 = y;
         c.m[0].ld_y = n;
-        kernels::wgemm::gemm(c, x, rows, im.ws, s);
+        kernels::wgemm::gemm(c, x, rows, *gws, gs);
         return true;
     };
     auto gemm_i8_multi = [&](const uint16_t* x, int rows, int k, const kernels::I8RowMat* mats, uint16_t* const* outs,
                              int nm) -> bool {
-        kernels::d2_bf16_to_q8_1(x, im.xq, k, rows, s);
+        kernels::d2_bf16_to_q8_1(x, im.xq, k, rows, gs);
         // the kernels round their f32 result straight into the bf16 destination: no conversion launch a matrix
         kernels::I8RowMat bm[3] = {};
         for (int m = 0; m < nm; ++m) bm[m] = {mats[m].w, reinterpret_cast<float*>(outs[m]), mats[m].n_out};
-        if (rows <= 3) kernels::native_i8row_mmvq_multi_bf16(bm, nm, im.xq, k, rows, s);
-        else kernels::native_i8row_mmvq_tiles_multi_bf16(bm, nm, im.xq, k, rows, s);
+        if (rows <= 3) kernels::native_i8row_mmvq_multi_bf16(bm, nm, im.xq, k, rows, gs);
+        else kernels::native_i8row_mmvq_tiles_multi_bf16(bm, nm, im.xq, k, rows, gs);
         return true;
     };
     // The decode window products (window_gemm.hpp) against the NVFP4 planes: up to three matrices of one K in a launch,
@@ -443,7 +467,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             c.m[m].y16 = ys[m];
             c.m[m].ld_y = n_out[m];
         }
-        kernels::wgemm::gemm(c, x, rows, im.ws, s);
+        kernels::wgemm::gemm(c, x, rows, *gws, gs);
         return true;
     };
     auto gemm = [&](const uint16_t* x, const dspine2::Nvfp4Mat& wt, uint16_t* y, int rows, int k, int n,
@@ -511,6 +535,27 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
     auto mark = [&](int k) {
         if (prof) cudaEventRecord(im.prof_ev[k], s);
     };
+    // Side-stream forks stay off on profiled passes (marks stay on one stream) and when bind could not make the stream.
+    const bool overlap = !prof && in.slots == 1 && im.side != nullptr && im.ev_fork != nullptr && im.ev_join != nullptr;
+    bool side_open = false;
+    auto side_begin = [&]() {
+        cudaEventRecord(im.ev_fork, s);
+        cudaStreamWaitEvent(im.side, im.ev_fork, 0);
+        gs = im.side;
+        gws = &im.ws_side;
+        side_open = true;
+    };
+    auto side_record = [&]() {   // side work queued; gemms return to the main stream; join later
+        cudaEventRecord(im.ev_join, im.side);
+        gs = s;
+        gws = &im.ws;
+    };
+    auto side_wait = [&]() {
+        if (!side_open) return;
+        cudaStreamWaitEvent(s, im.ev_join, 0);
+        side_open = false;
+        pdl_state().plain = 1;   // the next main launch follows the join, not a kernel of this stream
+    };
     auto body = [&]() -> bool {
     const kernels::PdlScope pdl(true, true);
     mark(0);
@@ -565,6 +610,41 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 ok = ok && gemm(im.hq_in, L.qsa_q_proj, im.q_raw, 7, H, 8192) &&
                      gemm2(im.hkv_in, L.qsa_k_proj, im.k_raw, 512, L.qsa_v_proj, im.v_raw, 512, 7, H);
             }
+            const bool gdn = li >= 2;
+            const bool gdn_fork = overlap && gdn && ok;
+            auto gdn_read = [&](cudaStream_t t) {
+                const bool wy = li >= 3;
+                ok = ok && gemm(im.hq_in, L.gdn_q_proj, im.qd, 7, H, 2048) &&
+                     gemm(im.hn_conv, L.gdn_in_proj_z, im.zsrc, 7, H, 4096);
+                const uint16_t* bnd = in.gdn_bnd[li - 2] + (size_t) i * 3 * H;
+                if (wy) {
+                    ok = ok && gemm2(im.hn_conv, L.gdn_k_proj, im.kbuf, 2048, L.gdn_v_proj, im.vbuf, 4096, 7, H) &&
+                         gemm_i8(im.hn_conv, L.gdn_ab, im.ab, 7, H, 64) &&
+                         gemm3(bnd, L.gdn_q_proj, im.bnd_q, 2048, L.gdn_k_proj, im.bnd_k, 2048,
+                               L.gdn_v_proj, im.bnd_v, 4096, 3, H);
+                } else {
+                    ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
+                }
+                if (prof && im.gdn_ev[li - 2][0] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][0], t);
+                d2_gdn_reader(im.qd, im.zsrc, wy ? im.kbuf : nullptr, wy ? im.vbuf : nullptr, wy ? im.ab : nullptr,
+                              L.gdn_conv_q, L.gdn_conv_kv, L.gdn_dt_bias, L.gdn_A_log, im.bnd_q, wy ? im.bnd_k : nullptr,
+                              wy ? im.bnd_v : nullptr, in.gdn_bnd_valid + (size_t) i * 3, L.gdn_norm,
+                              in.gdn_state[li - 2], in.gdn_state_slot_stride, in.gdn_state_head_stride,
+                              in.gdn_slot + i, vp, im.gdn_ogated, 1, 7, wy ? 1 : 0, eps, t);
+                if (prof && im.gdn_ev[li - 2][1] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][1], t);
+                ok = ok && gemm(im.gdn_ogated, L.gdn_out_proj, im.go, 7, 4096, H);
+            };
+            auto gdn_gate = [&]() {
+                ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
+                d2_slat_latg(im.stats, L.gate_s_down, L.gate_s_down_bias, im.hd, im.latg, 7, s);
+                ok = ok && gemm_bw(im.latg, L.gate_up, im.dyng, 7, 128, H);
+            };
+            if (gdn_fork) {
+                side_begin();
+                const kernels::PdlScope pdl_side(true, true);
+                gdn_read(im.side);
+                side_record();
+            }
             d2_qsa_prep(im.q_raw, im.k_raw, im.v_raw, apos, L.qsa_q_norm, L.qsa_k_norm, L.qsa_q_scale, im.q_grp,
                         im.k_blk, im.v_blk, 1, 7, eps, s);
             {
@@ -584,37 +664,20 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 if (prof && im.qsa_ev[li][1] != nullptr) cudaEventRecord(im.qsa_ev[li][1], s);
             }
             ok = ok && gemm(im.ao_heads, L.qsa_o_proj, im.ao, 7, 4096, H);
-            if (li >= 2 && ok) {
-                const bool wy = li >= 3;
-                ok = ok && gemm(im.hq_in, L.gdn_q_proj, im.qd, 7, H, 2048) &&
-                     gemm(im.hn_conv, L.gdn_in_proj_z, im.zsrc, 7, H, 4096);
-                const uint16_t* bnd = in.gdn_bnd[li - 2] + (size_t) i * 3 * H;
-                if (wy) {
-                    ok = ok && gemm2(im.hn_conv, L.gdn_k_proj, im.kbuf, 2048, L.gdn_v_proj, im.vbuf, 4096, 7, H) &&
-                         gemm_i8(im.hn_conv, L.gdn_ab, im.ab, 7, H, 64) &&
-                         gemm3(bnd, L.gdn_q_proj, im.bnd_q, 2048, L.gdn_k_proj, im.bnd_k, 2048,
-                               L.gdn_v_proj, im.bnd_v, 4096, 3, H);
-                } else {
-                    ok = ok && gemm(bnd, L.gdn_q_proj, im.bnd_q, 3, H, 2048);
-                }
-                if (prof && im.gdn_ev[li - 2][0] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][0], s);
-                d2_gdn_reader(im.qd, im.zsrc, wy ? im.kbuf : nullptr, wy ? im.vbuf : nullptr, wy ? im.ab : nullptr,
-                              L.gdn_conv_q, L.gdn_conv_kv, L.gdn_dt_bias, L.gdn_A_log, im.bnd_q, wy ? im.bnd_k : nullptr,
-                              wy ? im.bnd_v : nullptr, in.gdn_bnd_valid + (size_t) i * 3, L.gdn_norm,
-                              in.gdn_state[li - 2], in.gdn_state_slot_stride, in.gdn_state_head_stride,
-                              in.gdn_slot + i, vp, im.gdn_ogated, 1, 7, wy ? 1 : 0, eps, s);
-                if (prof && im.gdn_ev[li - 2][1] != nullptr) cudaEventRecord(im.gdn_ev[li - 2][1], s);
-                ok = ok && gemm(im.gdn_ogated, L.gdn_out_proj, im.go, 7, 4096, H);
-                ok = ok && gemm(im.hn_conv, L.gate_h_down, im.hd, 7, H, 128);
-                d2_slat_latg(im.stats, L.gate_s_down, L.gate_s_down_bias, im.hd, im.latg, 7, s);
-                ok = ok && gemm_bw(im.latg, L.gate_up, im.dyng, 7, 128, H);
+            if (gdn && ok && !gdn_fork) {
+                gdn_read(s);
+                gdn_gate();
             }
             // o_adapt: ao += linear(silu(linear(ao, down)), up)
             ok = ok && gemm(im.ao, L.qsa_o_adapt_down, im.adapt_tmp, 7, H, 256);
             d2_silu_bf16(im.adapt_tmp, im.adapt_tmp, 7 * 256, s);
             ok = ok && gemm(im.adapt_tmp, L.qsa_o_adapt_up, im.adapt_delta, 7, 256, H);
             d2_add_bf16(im.ao, im.adapt_delta, im.ao, 7 * H, s);
-            if (li >= 2) d2_clsm_gate_add(im.ao, im.go, im.dyng, L.gate_base_scale, 7, H, s);
+            if (gdn_fork) {
+                side_wait();
+                if (ok) gdn_gate();
+            }
+            if (gdn) d2_clsm_gate_add(im.ao, im.go, im.dyng, L.gate_base_scale, 7, H, s);
             // attention finish: h = res(h) + conv(ao), hn = rmsnorm(h, post_norm)
             d2_conv2_finish(im.ao, im.ak, L.attn_conv_base, im.h, nullptr, L.post_norm, im.h, im.hn, 1, H, eps, 0, 1, s);
             // MLP
@@ -627,6 +690,13 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 mark(2 + li * 2);
                 // QSP bridge hop
                 const HopWeights& hp = wts_.hops[li];
+                if (overlap) {   // state norm/proj reads h alone; senders and the head run beside it
+                    side_begin();
+                    const kernels::PdlScope pdl_side(true, true);
+                    d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, im.side);
+                    ok = ok && gemm(im.hn7, hp.w_hna, im.hn_all, 7, H, 1536);
+                    side_record();
+                }
                 d2_rmsnorm_snd6(im.h, hp.read_norm, im.hq_n, H, eps, s);
                 ok = ok && gemm2(im.hq_n, hp.read_gate, im.rg, 384, hp.read_down, im.rd, 384, 6, H);
                 d2_swiglu_bf16(im.rg, im.rd, im.vact, 6 * 384, s);
@@ -654,8 +724,12 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
                 mark(12 + li * 2);
                 d2_rmsnorm_e7(im.ea, im.e_pred, hp.emb_norm, im.e_in7, im.en7, eps, s);
                 ok = ok && gemm(im.en7, hp.w_ena, im.en_all, 7, H, 2560);
-                d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, s);
-                ok = ok && gemm(im.hn7, hp.w_hna, im.hn_all, 7, H, 1536);
+                if (overlap) side_wait();
+                else {
+                    d2_rmsnorm_bf16(im.h, hp.state_norm, im.hn7, 7, H, eps, s);
+                    ok = ok && gemm(im.hn7, hp.w_hna, im.hn_all, 7, H, 1536);
+                }
+                if (!ok) break;
                 d2_qsp_attn(im.hn_all, im.en_all, im.qsp_alibi, im.agg, 1, s);
                 d2_qsp_gate(im.hn_all, im.en_all, im.agg, wts_.gate_biases + li * 512,
                             wts_.rec_gate_biases + (li > 0 ? li - 1 : 0) * 512, im.u, im.umod, im.steer_in, 1,
@@ -676,18 +750,29 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         //    pass), top-1024 shortlist the tail rescores exactly; =1: the screened two-stage head with the exact pass
         //    (1.5 ms at this K: the threshold lists too many rows); =0: the exact full-vocab head (0.87 ms).
         static const int pass1_mode = (int) basalt::core::exp_flag("ds_pass1_screen", 2.0);
-        if (im.head->i8p() != nullptr && pass1_mode == 2) {
-            kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
-            kernels::i8p_screen_scores(im.head->i8p(), H, V, im.key, steps, im.logits7, V, s);
-        } else if (im.head->i8p() != nullptr && pass1_mode == 1) {
-            kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, s);
-            kernels::i8p_vhead(im.head->i8p(), H, V, im.key, steps, im.logits7, im.vhead_keep, im.vhead_scratch, s);
+        const bool pass_fork = overlap && im.head->i8p() != nullptr;
+        auto run_pass1 = [&](cudaStream_t t) {
+            if (im.head->i8p() != nullptr && pass1_mode == 2) {
+                kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, t);
+                kernels::i8p_screen_scores(im.head->i8p(), H, V, im.key, steps, im.logits7, V, t);
+            } else if (im.head->i8p() != nullptr && pass1_mode == 1) {
+                kernels::w8a8_quantize_bf16(im.hn, im.key, H, steps, t);
+                kernels::i8p_vhead(im.head->i8p(), H, V, im.key, steps, im.logits7, im.vhead_keep, im.vhead_scratch, t);
+            } else {
+                head_logits(im.hn, steps, im.logits7);
+            }
+            mark(20);
+            d2_topk_vocab(im.logits7, im.cand, steps, V, dspine2::kPass1Keep, t);
+            mark(21);
+        };
+        if (pass_fork) {
+            side_begin();
+            const kernels::PdlScope pdl_side(true, true);
+            run_pass1(im.side);
+            side_record();
         } else {
-            head_logits(im.hn, steps, im.logits7);
+            run_pass1(s);
         }
-        mark(20);
-        d2_topk_vocab(im.logits7, im.cand, steps, V, dspine2::kPass1Keep, s);
-        mark(21);
         // 4. the tail walk (only the steps the next window can carry)
         for (int step = 0; step < steps && ok; ++step) {
             if (step == 0) cudaMemcpyAsync(im.cur_tok, atok, 4, cudaMemcpyDeviceToDevice, s);
@@ -729,6 +814,8 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             }
             d2_pfx7_attn(im.qkv, im.pfx_kbuf, im.pfx_vbuf, im.tail_alibi, im.ao_p, 1, step, s);
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
+            if (step == 0 && pass_fork) side_wait();   // candidates ready; step 0's dots read them
+            if (!ok) break;
             const int K1 = dspine2::kPass1Keep;
             if (im.head->i8p() != nullptr) {
                 // the tail's m_out + pfx_delta add, the BF16 quantize and the candidate rows in one kernel (the same
@@ -753,7 +840,9 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             if (in.sample == nullptr || in.slots != 1)
                 cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
         }
+        if (side_open) side_wait();
     }
+    if (side_open) side_wait();
     if (ok && prof) {
         mark(22);
         im.prof_pending = true;
