@@ -357,7 +357,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         ss[i] = static_cast<Session*>(peers[i]);
         ss[i]->clear_drawn();
     }
-    if (count == 1 && ss[0]->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
+    if (count == 1 && ss[0]->solo_now()) return rt.solo_draft(anchors[0], pos[0], want != nullptr ? want[0] : 1);
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
     for (int i = 0; i < count; ++i) {
         if (pos[i] != ss[i]->pos0_ + ss[i]->kept_)
