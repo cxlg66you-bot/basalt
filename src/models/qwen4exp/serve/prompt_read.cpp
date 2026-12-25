@@ -570,6 +570,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 
 bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    if (rt_.ds_on && a0 == 0) rt_.ds_ring_reset(nullptr);
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {

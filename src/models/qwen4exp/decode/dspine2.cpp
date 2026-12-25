@@ -261,7 +261,7 @@ bool Dspine2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     im->qsteer = (uint16_t*) take(rH * 2);
     im->logits7 = (float*) take((size_t) 7 * V * 4);
     im->logits1 = (float*) take((size_t) V * 4);
-    im->cand = (int32_t*) take(7 * 1024 * 4);
+    im->cand = (int32_t*) take(7 * dspine2::kPass1Keep * 4);
     im->cur_tok = (int32_t*) take(4);
     im->gbuf = (uint16_t*) take(7 * 6144 * 2);
     im->ubuf = (uint16_t*) take(7 * 6144 * 2);
@@ -547,7 +547,7 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
         // 3. pass-1 top-k over the full vocabulary
         head_logits(im.hn, 7, im.logits7);
         mark(20);
-        d2_topk_vocab(im.logits7, im.cand, 7, V, 1024, s);
+        d2_topk_vocab(im.logits7, im.cand, 7, V, dspine2::kPass1Keep, s);
         mark(21);
         // 4. the tail walk
         for (int step = 0; step < 7 && ok; ++step) {
@@ -591,18 +591,22 @@ bool Dspine2Drafter::draft_greedy(const Dspine2Inputs& in, int32_t* out_tok, cud
             ok = ok && gemm(im.ao_p, wts_.tail_pfx_o, im.pfx_delta, 1, H, H);
             d2_add_to_f32(im.m_out, im.pfx_delta, im.xrow_f32, H, s);
             d2_to_bf16(im.xrow_f32, im.xrow_bf, H, s);
+            const int K1 = dspine2::kPass1Keep;
             if (im.head->i8p() != nullptr) {
                 d2_to_f32(im.xrow_bf, im.act_f32, H, s);
                 kernels::w8a8_quantize(im.act_f32, im.key, H, 1, s);
-                kernels::i8p_head_rows(im.head->i8p(), H, V, im.cand + step * 1024, 1024, im.key, 1, im.logits1, s);
+                kernels::i8p_head_rows(im.head->i8p(), H, V, im.cand + step * K1, K1, im.key, 1, im.logits1, s);
                 // the pick kernel reads the draw params from device memory, so a captured graph replays it per draft
                 if (in.sample != nullptr)
-                    d2_cand_pick(im.logits1, im.cand + step * 1024, im.cur_tok, 1024, in.sample, step, s);
+                    d2_cand_pick(im.logits1, im.cand + step * K1, im.cur_tok, K1, in.sample, step, s);
                 else
-                    d2_cand_argmax_dense(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, s);
+                    d2_cand_argmax_dense(im.logits1, im.cand + step * K1, im.cur_tok, 1, K1, s);
+                if (in.cand_scores != nullptr)
+                    cudaMemcpyAsync(in.cand_scores + (size_t) i * 7 * K1 + (size_t) step * K1, im.logits1,
+                                    (size_t) K1 * 4, cudaMemcpyDeviceToDevice, s);
             } else {
                 head_logits(im.xrow_bf, 1, im.logits1);
-                d2_cand_argmax(im.logits1, im.cand + step * 1024, im.cur_tok, 1, 1024, V, 1024, s);
+                d2_cand_argmax(im.logits1, im.cand + step * K1, im.cur_tok, 1, K1, V, K1, s);
             }
             cudaMemcpyAsync(outi + step, im.cur_tok, 4, cudaMemcpyDeviceToDevice, s);
         }

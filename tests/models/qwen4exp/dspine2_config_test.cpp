@@ -2,6 +2,7 @@
 // widths, the target layer maps and the CLSM GDN layer map (host only, no pack file).
 #include "basalt/models/qwen4exp/decode/dspine2.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -126,6 +127,15 @@ int main() {
     check(!accepts(replace_once(base, "[-1, -1, 34, 34, 38]", "[-1, -1, -1, 34, 38]")), "a readonly layer with no target GDN layer");
     check(!accepts(replace_once(base, "\"block\": 8", "\"block\": \"8\"")), "a block that is not a number");
     check(!accepts(replace_once(base, "\"tensors\": {}", "\"other\": {}")), "a record without its tensor table");
+    check(dspine2::kPass1Keep == 128 && dspine2::kPass1Topk == 1024, "pass-1 keep is 128; the pack's topk stays 1024");
+    {
+        auto slot = [](int64_t p) { return (int) (((p % 3) + 3) % 3); };
+        check(slot(10) != slot(11) && slot(11) != slot(12) && slot(10) != slot(12), "three consecutive GDN ring slots");
+        check(slot(13) == slot(10), "the fourth position overwrites the oldest");
+        const float s[4] = {1.0f, 3.0f, 2.0f, 0.0f};
+        const float want = 1.0f / (1.0f + std::exp(-1.0f) + std::exp(-2.0f) + std::exp(-3.0f));
+        check(std::fabs(dspine2::pass1_conf16(s, 4) - want) < 1e-5f, "16-way softmax mass of the max");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

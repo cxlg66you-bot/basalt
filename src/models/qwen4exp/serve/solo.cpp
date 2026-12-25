@@ -153,12 +153,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
         if (const Result zr = zero_slot(b, r.n_tokens); !zr.ok()) return zr;
     }
-    if (ds_on && (r.pos == 0 || r.pos != ds_last_pos + 1)) {
-        ds_filled = 0;
-        ds_last_pos = -2;
-        ds_keep_row = -1;
-        if (ds_bnd_dev != nullptr) cudaMemsetAsync(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2, ver.stream());
-    }
+    if (ds_on && (r.pos == 0 || r.pos != ds_last_pos + 1)) ds_ring_reset(ver.stream());
     if (r.pos > 0) { if (const Result pr = privatize_slot(b, r.pos); !pr.ok()) return pr; }
     if (const Result br = ensure_slot_backed(b, r.pos + r.n_tokens); !br.ok()) return br;
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
@@ -422,6 +417,15 @@ void Engine::ds_capture_commit(int keep) {
     ds_keep_row = keep - 1;
 }
 
+void Engine::ds_ring_reset(cudaStream_t s) {
+    ds_filled = 0;
+    ds_last_pos = -2;
+    ds_keep_row = -1;
+    if (ds_bnd_dev == nullptr) return;
+    if (s != nullptr) cudaMemsetAsync(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2, s);
+    else cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
+}
+
 // the DSpine2 drafter: one greedy block of 7 proposals from the anchor, reading the target's captured state
 Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     std::string e;
@@ -482,6 +486,7 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     }
     cudaMemcpyAsync(ds_sample_dev, &sp, sizeof sp, cudaMemcpyHostToDevice, s);
     in.sample = ds_sample_dev;
+    in.cand_scores = ds_scores_dev;
     // Curate the anchor row's QSA selection the way the reference drafter reads it: the last 512 positions of the
     // sequence plus the sparse cells before them, instead of the target's raw top-k blocks.
     basalt::kernels::d2_qsa_curate(ds_cap_sel_dev + (size_t) ds_keep_row * 2048, (int64_t) ds_cap.rows * 2048,
@@ -564,9 +569,13 @@ Result Engine::solo_draft_dspine2(int32_t anchor, int64_t pos) {
     dspine2.log_prof(commit_ms, sync_ms);
     int32_t out7[7];
     cudaMemcpy(out7, ds_out_dev, sizeof out7, cudaMemcpyDeviceToHost);
+    const int K1 = basalt::core::dspine2::kPass1Keep;
+    float scores[7 * basalt::core::dspine2::kPass1Keep];
+    const bool have_scores = ds_scores_dev != nullptr &&
+                             cudaMemcpy(scores, ds_scores_dev, sizeof scores, cudaMemcpyDeviceToHost) == cudaSuccess;
     for (int j = 0; j < 7; ++j) {
         solo_draft_[j] = out7[j];
-        solo_conf_[j] = 1.0f;
+        solo_conf_[j] = have_scores ? basalt::core::dspine2::pass1_conf16(scores + j * K1, K1) : 1.0f;
     }
     solo_n_ = 7;
     return {};

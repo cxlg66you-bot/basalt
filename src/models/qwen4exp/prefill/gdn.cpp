@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
+#include <cuda_runtime.h>
+
 namespace basalt::prefill {
 using namespace detail;
 
@@ -16,6 +18,24 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    const int64_t l = v.layer();
+    // DSpine2's GDN reader needs the last three mixer inputs of layers 34 and 38, including prompt rows the
+    // first decode window never sees. Slot position % 3; the next decode window continues the same ring.
+    if (owner.ds_gdn_bnd_ != nullptr && m.mixed_h != nullptr && (l == 34 || l == 38)) {
+        const int plane = l == 34 ? 0 : 1;
+        const int64_t nkeep = std::min<int64_t>(3, T);
+        for (int64_t t = T - nkeep; t < T; ++t) {
+            const int64_t pos = p0 + t;
+            const int ring = (int) (((pos % 3) + 3) % 3);
+            cudaMemcpyAsync(owner.ds_gdn_bnd_ + ((size_t) plane * 3 + ring) * 2048, m.mixed_h + (size_t) t * N,
+                            2048 * 2, cudaMemcpyDeviceToDevice, cs);
+        }
+        if (l == 38) {
+            if (owner.ds_gdn_last_pos_ != nullptr) *owner.ds_gdn_last_pos_ = p0 + T - 1;
+            if (owner.ds_gdn_filled_ != nullptr)
+                *owner.ds_gdn_filled_ = std::min(3, *owner.ds_gdn_filled_ + (int) nkeep);
+        }
+    }
     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16 product's)
@@ -23,7 +43,6 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                     err, i8::Epilogue::StoreBF16))
         return false;
     using basalt::models::qwen4exp::Proj;
-    const int64_t l = v.layer();
     adapt(l, {{Proj::Qkv, m.qkv, C}, {Proj::Z, m.z, ZV}}, m.mixed_h);
     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
         wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {

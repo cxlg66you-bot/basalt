@@ -31,6 +31,7 @@ struct Dspine2SampleParams;   // defined in kernels/dspine2_ops.hpp; only a poin
 struct CUstream_st;
 typedef struct CUstream_st* cudaStream_t;
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -46,6 +47,32 @@ inline constexpr int kBlock = 8, kProposals = 7, kConvKernel = 2, kConvGroup = 1
 inline constexpr int kQspCoreK = 8192, kQspClusters = 1024, kQspCap = 256, kQspTop = 2, kQspTranslator = 384;
 inline constexpr int kQspSpine = 512, kQspHeads = 8, kTailInter = 2048, kTailHeads = 16, kKSel = 2048, kWLoc = 512;
 inline constexpr int kPass1Topk = 1024, kAuxRank = 512, kCtxRank = 512;
+/// Tail rescore width. The pack still records pass1_topk_cand = kPass1Topk.
+inline constexpr int kPass1Keep = 128;
+
+/// 16-way softmax mass of the argmax among `k` candidate logits (the greedy pick's draft confidence).
+inline float pass1_conf16(const float* scores, int k) {
+    if (scores == nullptr || k <= 0) return 1.0f;
+    float mx = scores[0];
+    for (int i = 1; i < k; ++i)
+        if (scores[i] > mx) mx = scores[i];
+    const int n = k < 16 ? k : 16;
+    float top[16];
+    for (int i = 0; i < n; ++i) top[i] = -1.0e30f;
+    for (int i = 0; i < k; ++i) {
+        const float v = scores[i];
+        if (v <= top[n - 1]) continue;
+        int j = n - 1;
+        while (j > 0 && v > top[j - 1]) {
+            top[j] = top[j - 1];
+            --j;
+        }
+        top[j] = v;
+    }
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += std::exp(top[i] - mx);
+    return s > 0.0f ? 1.0f / s : 1.0f;
+}
 
 }  // namespace dspine2
 
@@ -227,6 +254,7 @@ struct Dspine2Inputs {
     // The tail walk's proposal draw, in device memory so a captured graph reads it per launch: drawn false takes
     // the argmax, true samples at temp/top_k/top-p. Null: the greedy argmax.
     const basalt::kernels::Dspine2SampleParams* sample = nullptr;
+    float* cand_scores = nullptr;  ///< [slots][7][kPass1Keep] the tail's dense candidate logits, for draft confidence
 };
 
 class Dspine2Drafter {

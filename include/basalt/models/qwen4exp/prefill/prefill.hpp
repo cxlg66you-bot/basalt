@@ -125,6 +125,13 @@ public:
     }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
+    /// DSpine2 GDN boundary: the last three mixer inputs of target layers 34 and 38, written as BF16 into `bnd`
+    /// [2][3][2048] at slot position % 3. `filled` and `last_pos` are host counters the next decode window continues from.
+    void set_dspine2_gdn_ring(uint16_t* bnd, int* filled, int64_t* last_pos) {
+        ds_gdn_bnd_ = bnd;
+        ds_gdn_filled_ = filled;
+        ds_gdn_last_pos_ = last_pos;
+    }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -308,6 +315,9 @@ private:
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
+    uint16_t* ds_gdn_bnd_ = nullptr;   ///< set_dspine2_gdn_ring
+    int* ds_gdn_filled_ = nullptr;
+    int64_t* ds_gdn_last_pos_ = nullptr;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)

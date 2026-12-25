@@ -613,8 +613,9 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int Session::own_window(const float* chance, int n) const {
-    const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    const bool block = e_.df_on || e_.dm_on || e_.ds_on;
+    const int cap = block ? e_.S : e_.S_mtp;
+    if (solo_now() && e_.solo_rule_on_ && !block) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
@@ -622,7 +623,7 @@ int Session::own_window(const float* chance, int n) const {
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * (block ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }

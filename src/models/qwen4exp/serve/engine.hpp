@@ -160,7 +160,7 @@ public:
     ~Engine();
     /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
     basalt::core::DraftCumTable draft_table() const {
-        return (df_on || dm_on) ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
+        return (df_on || dm_on || ds_on) ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
     }
     int init_before_input();
     int init_after_input();
@@ -295,6 +295,7 @@ private:
     uint16_t* ds_bnd_in_dev{}; ///< [2][3][2048] bf16: the boundary rows in chronological order
     uint8_t* ds_bndvalid_dev{};
     int32_t *ds_anc_tok_dev{}, *ds_anc_pos_dev{}, *ds_cnt_dev{}, *ds_slot_dev{}, *ds_out_dev{};
+    float* ds_scores_dev{};  ///< [7][kPass1Keep] the tail's candidate logits, read for draft confidence
     uint8_t* ds_zero_valid_dev{};
     int64_t ds_last_pos = -2;
     int ds_keep_row = -1;
@@ -738,6 +739,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dspine2(int32_t anchor, int64_t pos);
     void ds_capture_commit(int keep);
+    void ds_ring_reset(cudaStream_t s);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};

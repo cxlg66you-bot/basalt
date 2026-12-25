@@ -297,11 +297,13 @@ int Engine::init_verify() {
             cudaMalloc((void**) &ds_cnt_dev, 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_slot_dev, 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_out_dev, 7 * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ds_scores_dev, (size_t) 7 * basalt::core::dspine2::kPass1Keep * 4) != cudaSuccess ||
             cudaMalloc((void**) &ds_zero_valid_dev, 1) != cudaSuccess) {
             basalt::log::error("basalt serve", "dspine2: the capture buffers failed");
             return 1;
         }
         cudaMemset(ds_bnd_dev, 0, (size_t) 2 * 3 * 2048 * 2);
+        cudaMemset(ds_scores_dev, 0, (size_t) 7 * basalt::core::dspine2::kPass1Keep * 4);
         {
             int32_t step_h[basalt::kernels::kStepCount] = {};
             step_h[basalt::kernels::kStepWidth] = 2048;
@@ -316,6 +318,10 @@ int Engine::init_verify() {
         ver.set_dspine2_capture(&ds_cap);
         ver.set_dflash2_taps(ds_tap_dev, 6 * 2048, {19, 23, 27, 31, 35, 39});
         for (int st = 1; st < n_stages; ++st) stage_ver(st).set_dspine2_capture(&ds_cap);
+        // prompt chunks write the GDN boundary ring on the main card (layers 34/38); a later GPU's mixed rows stay there
+        sp.set_dspine2_gdn_ring(ds_bnd_dev, &ds_filled, &ds_last_pos);
+        basalt::log::info("basalt serve", "dspine2 drafter: 7 proposals, pass-1 %d candidates",
+                          basalt::core::dspine2::kPass1Keep);
     }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
