@@ -50,6 +50,7 @@ class Checkpoint:
             items = sorted(((side.get(p.name, "") + k, v) for k, v in head.items() if k != "__metadata__"),
                            key=lambda kv: kv[1]["data_offsets"][0])
             for k, v in items:
+                if k.startswith('__fitq_'): continue
                 if k in self.t:
                     raise S.ConvertError(f"{p.name}: duplicate tensor {k}")
                 a, b = v["data_offsets"]

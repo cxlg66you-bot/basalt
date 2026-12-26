@@ -32,6 +32,7 @@
 #include <algorithm>
 
 #include "basalt/artifact/gguf_split.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
@@ -183,10 +184,23 @@ inline const char* ggml_type_name(uint32_t t) {
     case 221: return "STQ_P1_W18_N52";
     case 222: return "STQ_P1_W18_N54";
     case 223: return "STQ_P1_W18_N56";
-    case 224: return "STQ_P1_W18_N58";
-    case 225: return "STQ_P1_W18_N60";
-    case 226: return "STQ_P1_W18_N62";
-    case 227: return "STQ_P1_W18_N64";
+    // FITQ 2.0 (kernels/cpu/fitq2_cpu.hpp): 224..239
+    case 224: return "FITQ2_0P5";
+    case 225: return "FITQ2_0P75";
+    case 226: return "FITQ2_1";
+    case 227: return "FITQ2_1P25";
+    case 228: return "FITQ2_1P5";
+    case 229: return "FITQ2_1P75";
+    case 230: return "FITQ2_2";
+    case 231: return "FITQ2_2P5";
+    case 232: return "FITQ2_3";
+    case 233: return "FITQ2_3P5";
+    case 234: return "FITQ2_4";
+    case 235: return "FITQ2_4P5";
+    case 236: return "FITQ2_5";
+    case 237: return "FITQ2_5P5";
+    case 238: return "FITQ2_6";
+    case 239: return "FITQ2_PLAIN8";
     default:
         return "?";
     }
@@ -666,6 +680,8 @@ private:
 // Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
+    if (t.shape.size() == 2 && kernels::cpu::fitq2_supported((int) t.type))
+        return kernels::cpu::fitq2_matrix_pack_bytes((int) t.type, (int64_t) t.shape[0], (int64_t) t.shape[1]);
     int be = 0, bb = 0;
     if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;

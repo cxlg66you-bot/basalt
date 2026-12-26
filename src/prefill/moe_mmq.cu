@@ -252,6 +252,8 @@ size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
 }
 
 size_t read_past_bytes(int t, int64_t cols) {
+    if (t >= 224 && t <= 239) return 0;
+
     if (t == kMxfp8) return 0;
     const int64_t qk = ggml_blck_size((ggml_type) t), per = MMQ_ITER_K / qk, blocks = cols / qk;
     return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;

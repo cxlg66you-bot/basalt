@@ -17,6 +17,8 @@
 
 namespace basalt::kernels::cpu {
 
+inline constexpr bool fitq2_native_type(int type) noexcept { return type >= 224 && type <= 239; }
+
 /// Bytes of the largest quantized activation any native layer uses (5120 values as Q8_K: 20 x 292).  An EXL3 layer's
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
 inline constexpr size_t kNativeActBytes = 6144;

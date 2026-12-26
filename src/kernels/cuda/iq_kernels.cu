@@ -170,6 +170,7 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
+    if (t >= 224 && t <= 239) return 0;
     switch (t) {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);

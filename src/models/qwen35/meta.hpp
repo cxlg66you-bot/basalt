@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <initializer_list>
@@ -19,6 +20,11 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
+    if (kernels::cpu::fitq2_supported((int) type)) {
+        if (rows % 128 || cols % 128)
+            return "qwen35: " + base + ".weight FITQ2 requires 128-aligned rows and cols";
+        return {};
+    }
     if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8)
         return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES and F8_E4M3";
     if (type == kTypeNvfp4Planes && !kernels::nvfp4p::fits(rows, cols))

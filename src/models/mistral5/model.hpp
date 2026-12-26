@@ -113,6 +113,8 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    /// The FITQ 2.0 expert descriptors per layer; null when the pack's experts are not FITQ 2.0.
+    const std::vector<const void*>& fitq2_descs() const { return fitq2_descs_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
@@ -265,6 +267,7 @@ private:
     bool upload_ksplit_tp2(std::string& err);
 
     Pack pack_;
+    std::vector<const void*> fitq2_descs_;
     adapter::Bank bank_;
     Geometry local_geo_;
     model::ModelDesc desc_;

@@ -354,4 +354,20 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
     check("softcap_rows");
 }
 
+__global__ void __launch_bounds__(256) swiglu_f32_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                         float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    swiglu_f32_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(gate, up, out, n);
+    check("swiglu_f32");
+}
+
 }  // namespace basalt::models::museglimmer

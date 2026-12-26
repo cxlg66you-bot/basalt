@@ -1,3 +1,6 @@
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
@@ -107,9 +110,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
     {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+        const int gu_type = g.expert_gu_type, d_type = g.expert_d_type, up_type = g.expert_up_type;
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, g.n_latent, g.n_ff_exp, 0.f,
+                                                             up_type);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        size_t ex_scr_bytes = bk::native_expert_scratch_bytes(L, RW * g.n_used);   // a window's
+        if (kernels::cpu::fitq2_supported(gu_type))
+            ex_scr_bytes = std::max(ex_scr_bytes, basalt_fitq2::scratch_bytes(RW * g.n_used, g.n_latent, g.n_ff_exp));
+        w.ex_scr = a(ex_scr_bytes);
     }
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)

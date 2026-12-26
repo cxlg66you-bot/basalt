@@ -388,7 +388,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.on_peer.assign(tab_n, 0);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    const auto& ef = m.pack().experts.front();
+    p.layout = kernels::native_expert_layout(ef.gu_type, ef.d_type, g.n_latent, g.n_ff_exp, 0.f, ef.gu_type);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);

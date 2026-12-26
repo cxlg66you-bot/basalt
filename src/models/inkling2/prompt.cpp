@@ -1,5 +1,6 @@
 // src/models/inkling2/prompt.cpp - the prompt path of an Inkling 2 session: setup, the card lanes, the chunk loop and the cross-card steps.
 #include "models/inkling2/prompt_internal.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -414,6 +415,7 @@ bool Prompt::init_lane(std::string& err) {
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerWeights& w = m_.layer(l);
         if (!lane_runs(l)) continue;
+        if (basalt::kernels::cpu::fitq2_supported(w.gu_type) && basalt::kernels::cpu::fitq2_supported(w.d_type)) continue;
         if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
         if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) {
             (void) cudaStreamSynchronize(strm());

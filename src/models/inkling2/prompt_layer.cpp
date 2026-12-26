@@ -1,5 +1,7 @@
 // src/models/inkling2/prompt_layer.cpp - the prompt path's layer visit: attention, the experts of each quantization and the peer exchange.
 #include "models/inkling2/prompt_internal.hpp"
+#include "models/inkling2/fitq2_experts.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -248,6 +250,9 @@ void Prompt::peer_join(int n) {
 bool Prompt::local_experts(const LayerWeights& w, int n, int rows) {
     const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
     bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
+    if (bk::cpu::fitq2_supported(w.gu_type) && bk::cpu::fitq2_supported(w.d_type)) {
+        return experts_fitq2(w, n, rows);
+    }
     if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
         return experts_fp4(w, n, rows);
     }
@@ -433,6 +438,17 @@ bool Prompt::experts_fp4(const LayerWeights& w, int n, int rows) {
     fp4::run(d, strm());
     if (w.slot_map && !staging_read()) return false;
     moe_combine_f16(gu16, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+    return true;
+}
+
+bool Prompt::experts_fitq2(const LayerWeights& w, int n, int rows) {
+    const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
+    if (!staged_ready(w)) return false;
+    fitq2_exp::prompt_grouped(w.gu_type, w.d_type, E, F, g_.gate_softcap, g_.up_softcap,
+                              w.experts, w.expert_stride, n, b().bounds, b().tok, b().dst,
+                              pairs, b().nrm, b().gu, strm());
+    if (w.slot_map && !staging_read()) return false;
+    moe_combine(b().gu, b().rw, rows, k, b().moe, strm(), b().ids);
     return true;
 }
 

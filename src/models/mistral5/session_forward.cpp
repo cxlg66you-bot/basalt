@@ -1,3 +1,6 @@
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/session_forward.cpp - a Mistral 5 session's forward: a call's staging, the window's graph, the
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
@@ -524,11 +527,17 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    const auto& ef = m_.pack().experts.front();
+    bk::NativeExpertLayout L = bk::native_expert_layout(ef.gu_type, ef.d_type, LT, g_.n_ff_exp, 0.f, ef.gu_type);
     bk::native_expert_gateless(L, g_.clamp);
     L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
+    if (const void* desc = m_.fitq2_descs().empty() ? nullptr : m_.fitq2_descs()[(size_t) mw.layer]) {
+        basalt_fitq2::run_grouped(LT, g_.n_ff_exp, desc, ids, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                                  std::min(pairs, g_.n_expert), pairs, w.exq, w.ex_scr, w.ex_rows, stream_, g_.clamp);
+        return;
+    }
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
 }

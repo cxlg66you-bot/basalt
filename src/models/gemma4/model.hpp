@@ -31,6 +31,7 @@ struct Mat {
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
     basalt::kernels::wgemm::Format fmt = basalt::kernels::wgemm::Format::F8;
+    int fitq2_type = 0;
 };
 
 struct LayerWeights {

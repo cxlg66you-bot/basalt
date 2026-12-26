@@ -15,6 +15,8 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
@@ -50,6 +52,7 @@ namespace wg = kernels::wgemm;
 // window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
 // kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
+static inline bool is_fitq2(int type) { return kernels::cpu::fitq2_supported(type); }
 static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
@@ -63,6 +66,7 @@ static inline int64_t draft_vocab(const Model& m) {
 
 // rows 0..T-1 of x readied for products of `type`
 static inline const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
+    if (is_fitq2(type)) return x;
     if (on_wg(type)) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
@@ -77,8 +81,9 @@ static inline const void* wnorm(Model& m, const float* x, const float* w, float*
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
     }
-    kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
-    return wact(m, xn, type, cols, T, s);
+    float* dst = xn ? xn : m.ws.xn;
+    kernels::rms_norm_rows(x, w, dst, T, cols, eps, s);
+    return wact(m, dst, type, cols, T, s);
 }
 // the same for BF16 rows (the residual)
 static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
@@ -87,8 +92,9 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
     }
-    kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
-    return wact(m, xn, type, cols, T, s);
+    float* dst = xn ? xn : m.ws.xn;
+    kernels::rms_norm_rows(x, w, dst, T, cols, eps, s);
+    return wact(m, dst, type, cols, T, s);
 }
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
 static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
@@ -129,6 +135,10 @@ static inline wg::Matrix wmat(const Linear& l, float* y) {
 
 // y [T][rows] = scale W x
 static inline void prod(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if (is_fitq2(l.type)) {
+        kernels::fitq2_dense::gemm_f32(l.w, l.type, l.rows, l.cols, (const float*) xq, T, y, s);
+        return;
+    }
     if (on_wg(l.type)) {
         wg::Call c = wcall(l);
         c.m[0] = wmat(l, y);
@@ -160,6 +170,11 @@ static inline void prod_group(Model& m, const float* x, const void* xq, int type
 }
 // x [T][rows] += scale W y into the BF16 residual (the add in fp32, rounded once; in the window gemm's epilogue)
 static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t* x, int T, cudaStream_t s) {
+    if (is_fitq2(l.type)) {
+        kernels::fitq2_dense::gemm_f32(l.w, l.type, l.rows, l.cols, (const float*) yq, T, m.ws.tmp, s);
+        kernels::add_scaled(x, m.ws.tmp, nullptr, (int64_t) T * l.rows, s);
+        return;
+    }
     if (on_wg(l.type)) {
         wg::Call c = wcall(l, wg::Epilogue::AddBf16);
         c.m[0] = wmat(l, nullptr);
@@ -185,7 +200,7 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     }
     WindowScratch& b = m.ws;
     float* out = h ? h : b.h;
-    if (on_wg(gate.type) || on_wg(up.type)) {   // products (their scales applied), then SwiGLU
+    if (on_wg(gate.type) || on_wg(up.type) || is_fitq2(gate.type) || is_fitq2(up.type)) {   // products (their scales applied), then SwiGLU
         prod_group(m, x, xq, gate.type, {{&gate, b.g}, {&up, b.u}}, T, s);
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, out, T, gate.rows, gate.rows, s);
     } else {
@@ -200,6 +215,10 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
 static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+    if (is_fitq2(l.type)) {
+        kernels::fitq2_dense::gemm_f32(l.w, l.type, l.rows, l.cols, m.cs.x_fitq, T, y, s, 1);
+        return;
+    }
     const void* xq = m.cs.xq;
     if (l.type == kTypeF8) {
         prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
@@ -230,6 +249,7 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
 // planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
 static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
+    if (is_fitq2(type)) { b.x_fitq = x; return; }
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);

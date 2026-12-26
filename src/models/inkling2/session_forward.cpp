@@ -1,5 +1,7 @@
 // src/models/inkling2/session_forward.cpp - a session's forward: scratch allocation, layer visits, the side lanes, the head and the batch's admit and complete.
 #include "models/inkling2/session_internal.hpp"
+#include "models/inkling2/fitq2_experts.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -153,13 +155,17 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     // the guessed experts into L2 during o_proj + post_attn + router right before MoE reads them.
     const bool defer_guess = full && full_keys >= 16384;
     const auto launch_guess_prefetch = [&]() {
-        const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-        cudaEventRecord(k.pf_ev, k.stream);
-        cudaStreamWaitEvent(k.pf_st, k.pf_ev, 0);
-        cudaStreamWaitEvent(k.pf_st, k.gs_ev, 0);
-        expert_prefetch(x.gs_ids_ + (size_t) vi * kGuessExperts, kGuessExperts / rows * rows, w.blob_table,
-                        (uint64_t) Lx.down_off & ~(uint64_t) 15, x.pf_sink_, k.pf_st);
-        k.pf_on = true;
+        const uint64_t pf_bytes = (bk::cpu::fitq2_supported(w.gu_type) && bk::cpu::fitq2_supported(w.d_type))
+            ? (fitq2_exp::gated_down_off(w.gu_type, w.d_type, E, g_.n_ff_exp) & ~(uint64_t) 15)
+            : ((uint64_t) bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp).down_off & ~(uint64_t) 15);
+        if (pf_bytes >= 16) {
+            cudaEventRecord(k.pf_ev, k.stream);
+            cudaStreamWaitEvent(k.pf_st, k.pf_ev, 0);
+            cudaStreamWaitEvent(k.pf_st, k.gs_ev, 0);
+            expert_prefetch(x.gs_ids_ + (size_t) vi * kGuessExperts, kGuessExperts / rows * rows, w.blob_table,
+                            pf_bytes, x.pf_sink_, k.pf_st);
+            k.pf_on = true;
+        }
     };
     if (has_prev_guess && !defer_guess) launch_guess_prefetch();
     // convolutions, clips, caches (the attention prepares them)
@@ -220,11 +226,19 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
     // before the experts runs (it starts once the output projection is done)
     if (!guess && rows <= kDecodeRows) {
-        const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-        cudaEventRecord(k.ra_ev, k.stream);
-        cudaStreamWaitEvent(k.ra_st, k.ra_ev, 0);
-        expert_read_ahead(k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi, (uint64_t) Lx.down_off & ~(uint64_t) 15, k.ra_st);
-        k.ra_on = true;
+        uint64_t ra_bytes = 0;
+        if (bk::cpu::fitq2_supported(w.gu_type) && bk::cpu::fitq2_supported(w.d_type)) {
+            ra_bytes = fitq2_exp::gated_down_off(w.gu_type, w.d_type, E, g_.n_ff_exp) & ~(uint64_t) 15;
+        } else {
+            const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            ra_bytes = (uint64_t) Lx.down_off & ~(uint64_t) 15;
+        }
+        if (ra_bytes >= 16) {
+            cudaEventRecord(k.ra_ev, k.stream);
+            cudaStreamWaitEvent(k.ra_st, k.ra_ev, 0);
+            expert_read_ahead(k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi, ra_bytes, k.ra_st);
+            k.ra_on = true;
+        }
     }
     // the attention's convolution and the residual (a block's first layer starts a new sum), then the MLP's input
     PostAttn pa;
@@ -300,8 +314,9 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
                  k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);
     }
     if (on_cpu) sh_->cpu->start(l, rows, ids, k.stream);
+    const bool is_fitq2 = bk::cpu::fitq2_supported(w.gu_type) && bk::cpu::fitq2_supported(w.d_type);
     ExpertCall ec;
-    ec.L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+    if (!is_fitq2) ec.L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
     ec.L.gate_softcap = g_.gate_softcap;
     ec.L.up_softcap = g_.up_softcap;
     ec.ptr = x.ex_ptr_;
@@ -336,7 +351,17 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
         l2_fill(m_.layer(g_.visits[(size_t) vi + 1].layer).proj, proj_bytes(), k.fl_blocks, x.fl_sink_, k.fl_st);
     };
     const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
-    if (fast_experts) {
+    if (is_fitq2) {
+        fitq2_exp::decode_grouped(w.gu_type, w.d_type, E, g_.n_ff_exp, g_.gate_softcap, g_.up_softcap,
+                                  x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
+                                  std::min(ec.pairs, g_.n_expert), ec.pairs, nrm, x.ex_rows_, k.stream);
+        if (on_cpu) {
+            fill_next();
+            sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+            fork_open_ = false;
+        }
+        experts_finish(ec, mf, rows, k.stream);
+    } else if (fast_experts) {
         experts_gate_up(ec, k.stream);
         if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
             experts_down_rows(ec, mf, rows, k.stream);
@@ -540,8 +565,10 @@ int Session::fill_blocks(int device) const {
     size_t guess = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         const LayerWeights& w = m_.layer(l);
-        const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp);
-        guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * (size_t) Lx.down_off);
+        const size_t down_off_sz = (bk::cpu::fitq2_supported(w.gu_type) && bk::cpu::fitq2_supported(w.d_type))
+            ? (size_t) fitq2_exp::gated_down_off(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp)
+            : (size_t) bk::native_expert_layout(w.gu_type, w.d_type, g_.n_embd, g_.n_ff_exp).down_off;
+        guess = std::max(guess, (size_t) std::max(Scratch::kGuessExperts, kAheadExperts) * down_off_sz);
     }
     return proj_bytes() + guess <= (size_t) l2 ? 2 * sms : 0;
 }

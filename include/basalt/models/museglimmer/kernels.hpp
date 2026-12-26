@@ -259,5 +259,7 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
+/// Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] for n fp32 elements.
+void swiglu_f32(const float* gate, const float* up, float* out, int64_t n, void* stream);
 
 }  // namespace basalt::models::museglimmer

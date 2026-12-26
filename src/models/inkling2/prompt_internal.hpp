@@ -200,6 +200,7 @@ private:
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
     bool experts_mxfp8(const LayerWeights& w, int n, int rows);
     bool experts_fp4(const LayerWeights& w, int n, int rows);
+    bool experts_fitq2(const LayerWeights& w, int n, int rows);
 
     InklingModel& m_;
     const Geometry& g_;

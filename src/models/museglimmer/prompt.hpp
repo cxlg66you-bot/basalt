@@ -110,7 +110,8 @@ private:
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
-    float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
+    float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr; // [C][E]
+    float *fg_ = nullptr, *fu_ = nullptr;                      // [C][n_ff] FITQ2 MLP scratch
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
     float* ad_z_ = nullptr;                                     // with adapters: their steps' scratch
     void* a4_ = nullptr;                                        // a product's FP4 input [C][max(n_embd, qd)]

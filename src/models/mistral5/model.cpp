@@ -1,3 +1,6 @@
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
+#include "models/mistral5/fitq2_dispatch.hpp"
 // src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the main card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
@@ -474,9 +477,24 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     desc_.n_ff_exp = g.n_ff_exp;
     desc_.n_expert_shared = 1;
     desc_.context_length = g.context_length;
+    const bool fitq2_experts = !pack_.experts.empty() && kernels::cpu::fitq2_supported(pack_.experts.front().gu_type);
     for (const ExpertLayer& e : pack_.experts) {
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
+    }
+    if (fitq2_experts) {
+        fitq2_descs_.assign(pack_.experts.size(), nullptr);
+        for (size_t l = 0; l < pack_.experts.size(); ++l) {
+            std::vector<basalt_fitq2::Fitq2GatelessDesc> descs;
+            for (int i = 0; i < g.n_expert; ++i)
+                descs.push_back(basalt_fitq2::make_gateless_desc(pack_.experts[l].gu_type_of(i),
+                                                                pack_.experts[l].d_type_of(i), g.n_latent, g.n_ff_exp));
+            const size_t size = descs.size() * sizeof(descs.front());
+            auto* data = (const void*) device_buf(size);
+            if (!data || cudaMemcpy((void*) data, descs.data(), size, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("cannot upload FITQ2 expert descriptors");
+            fitq2_descs_[l] = data;
+        }
     }
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
@@ -571,8 +589,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
     for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (el.blob_bytes != (fitq2_experts
+                                 ? kernels::cpu::fitq2_gateless_blob_bytes(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp)
+                                 : (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17))
+            return fail("experts.layout: a blob is not an MXFP4 or FITQ 2.0 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {

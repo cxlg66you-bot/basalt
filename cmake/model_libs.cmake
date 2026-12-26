@@ -362,7 +362,7 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
 set_target_properties(inkling2_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
-add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
+add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu src/models/inkling2/fitq2_experts.cu)
 set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})

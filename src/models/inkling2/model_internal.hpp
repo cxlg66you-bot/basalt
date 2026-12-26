@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -26,6 +27,8 @@ inline uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraph
 // A blob's stride on the card: whole blocks of its gate/up type and of its down type, and 16 bytes, so a kernel can read
 // each expert's blocks in place (a layer's two types may differ: IQ gate/up over Q2_0 or IQ4_NL down).
 inline uint64_t expert_stride(int gu_type, int d_type, uint64_t blob) {
+    if (basalt::kernels::cpu::fitq2_supported(gu_type) && basalt::kernels::cpu::fitq2_supported(d_type))
+        return (blob + 15ull) & ~15ull;
     uint64_t unit = 16;
     for (int t : {gu_type, d_type}) unit = std::lcm(unit, (uint64_t) ggml_type_size((ggml_type) t));
     return (blob + unit - 1) / unit * unit;

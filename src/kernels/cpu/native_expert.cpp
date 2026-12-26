@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq2_basalt_avx2.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -198,6 +199,24 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    if (fitq2_native_type(gu_type) || fitq2_native_type(d_type)) {
+        if (!fitq2_native_type(gu_type) || !fitq2_native_type(d_type) || up_type != gu_type ||
+            n_embd <= 0 || n_ff <= 0 || n_embd % 128 || n_ff % 128 || n_embd > 8192 || n_ff > 8192) {
+            err = "native experts: invalid FITQ2 type or geometry";
+            return false;
+        }
+        f.gu_type = gu_type; f.up_type = gu_type; f.d_type = d_type;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd; f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = 0.f; f.relu2_cap = swiglu_limit;
+        const size_t up = (size_t) basalt_fitq2::fitq2_trellis_bytes(gu_type, n_embd, n_ff);
+        const size_t down = (size_t) basalt_fitq2::fitq2_trellis_bytes(d_type, n_ff, n_embd);
+        if (!up || !down) { err = "native experts: unsupported FITQ2 code"; return false; }
+        f.gu_row = f.up_row = up / (size_t) n_ff; f.up_off = 0; f.down_off = up;
+        f.d_row = down / (size_t) n_embd; f.tail = 8 * (size_t) (n_embd + n_ff);
+        f.bytes = up + down + f.tail; f.act_bytes = sizeof(float) * (size_t) n_embd; f.h_bytes = sizeof(float) * (size_t) n_ff;
+        return true;
+    }
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
@@ -319,6 +338,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 
 void native_fmt_gateless(NativeFmt& f, float cap) {
     f.relu2_cap = cap;
+    if (fitq2_native_type(f.gu_type)) return;
     f.up_off = 0;
     f.down_off = f.up_row * (size_t) f.n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
@@ -376,6 +396,11 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (fitq2_native_type(f.gu_type)) {
+        if (r0 == 0) basalt_fitq2::cpu::fitq2_eval_up(f.gu_type, f.d_type, blob, (const float* const*) act, nt, (int) f.n_embd,
+                                                       (int) f.n_ff, f.relu2_cap, ff);
+        return;
+    }
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -539,6 +564,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       int r0, int r1) {
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
+        return;
+    }
+    if (fitq2_native_type(f.d_type)) {
+        if (r0 == 0) basalt_fitq2::cpu::fitq2_eval_down(f.d_type, f.gu_type, blob, (const float* const*) hq, nt, (int) f.n_embd,
+                                                         (int) f.n_ff, out);
         return;
     }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {

@@ -2,6 +2,8 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/gemma4/model.hpp"
+#include "basalt/kernels/fitq2_dense.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
@@ -286,6 +288,33 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
                       std::string& err, bool per_row, bool nvfp4) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
+    if (t && kernels::cpu::fitq2_supported(t->type)) {
+        const uint64_t want = kernels::cpu::fitq2_matrix_pack_bytes(t->type, K, rows);
+        if (t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (rows % 128) || (K % 128)) {
+            err = name + ".weight FITQ2 shape/bytes mismatch";
+            return false;
+        }
+        void* p = device_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = p;
+        it.device = device_;
+        reads.add(it);
+        m.w = static_cast<uint8_t*>(p);
+        m.rows = rows;
+        m.K = K;
+        m.fitq2_type = t->type;
+        m.scale = nullptr;
+        weight_bytes_ += t->bytes;
+        kernels::fitq2_dense::ensure_scratch(device_, 512, (int) K, (int) rows, 8);
+        return true;
+    }
     const int type = nvfp4 ? kTypeNvfp4Planes : kTypeF8;
     const uint64_t want = nvfp4 ? (uint64_t) nvfp4p::bytes(rows, K) : (uint64_t) rows * K;
     if (!t || t->type != type || t->bytes != want || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||

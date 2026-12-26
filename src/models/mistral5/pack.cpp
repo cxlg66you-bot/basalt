@@ -1,5 +1,7 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq2_cpu.hpp"
 
 #include "basalt/model/pack_json.hpp"
 
@@ -155,8 +157,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
+            !((gu == kTypeMxfp4 && dt == kTypeMxfp4) ||
+              (kernels::cpu::fitq2_supported((int) gu) && kernels::cpu::fitq2_supported((int) dt)))) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
@@ -168,6 +171,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    if (!p.experts.empty()) {
+        p.geo.expert_gu_type = p.experts.front().gu_type;
+        p.geo.expert_d_type = p.experts.front().d_type;
+        p.geo.expert_up_type =
+            p.experts.front().has_per_expert() ? p.experts.front().expert_up_type.front() : p.experts.front().gu_type;
+    }
     return true;
 }
 
