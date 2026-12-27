@@ -317,6 +317,21 @@ void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, co
     check("moe_plan_q8");
 }
 
+void expert_half(const float* x, const int32_t* tok, uint16_t* out, int rows, int width, float cap, void* stream) {
+    half_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, tok, (__half*) out, width, cap);
+    check("expert half");
+}
+
+void expert_scatter(const float* x, const int32_t* dst, float* out, int rows, int width, void* stream) {
+    scatter_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, dst, out, width);
+    check("expert scatter");
+}
+
+void local_expert_ids(const int32_t* ids, const unsigned long long* tab, int32_t* local, int count, void* st) {
+    local_ids_kernel<<<(count + 255) / 256, 256, 0, (cudaStream_t) st>>>(ids, tab, local, count);
+    check("local expert ids");
+}
+
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
     if (rows <= 0) return;
