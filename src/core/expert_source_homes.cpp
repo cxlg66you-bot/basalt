@@ -272,7 +272,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
     }
     LoadPlan top_plan;
-    const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
+    const int top_file = top_plan.file(path_, file_);
     for (size_t k = 0; k < pick.size(); ++k) {
         LoadItem it;
         it.file = top_file;
@@ -378,6 +378,13 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expe
     spare_free_.pop_back();
     spare_cap_[off] = cap;
     return dst;
+}
+
+bool FileExpertSource::spare_pinned(int64_t layer, uint64_t off, int64_t expert) const {
+    if (!complement_ready_ || layer < 0 || layer >= n_layers_) return false;
+    const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert)
+                                                             : layer_blob_bytes_[(size_t) layer];
+    return offset_pinned(off, need);
 }
 
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {

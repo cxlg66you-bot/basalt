@@ -38,7 +38,7 @@ target_link_libraries(core_host PUBLIC platform warnings)
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
-                             src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp)
+                             src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp src/core/sha256.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -84,6 +84,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/mmq_fixup.cu
     src/prefill/mmq/quantize.cu
+    src/prefill/mmq/instances/mmq_q1_0.cu
     src/prefill/mmq/instances/mmq_q2_0.cu
     src/prefill/mmq/instances/mmq_iq1_s.cu
     src/prefill/mmq/instances/mmq_iq1_m.cu
@@ -146,6 +147,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/zha.cu
                         src/kernels/cuda/iq_grouped_down.cu
                         src/kernels/cuda/iq_mmvq.cu
                         src/kernels/cuda/gdn_window.cu
@@ -280,6 +282,17 @@ if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()
 if(BUILD_TESTING)
+  add_executable(zha_test tests/kernels/zha_test.cpp)
+  target_include_directories(zha_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(zha_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME zha_test COMMAND zha_test)
+  set_tests_properties(zha_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the WDDM eviction backing of a device allocation given back to the commit (a no-op off Windows)
+  add_executable(platform_vram_backing_test src/platform/vram_backing_test.cpp)
+  target_link_libraries(platform_vram_backing_test PRIVATE core ${_gpu_runtime_target})
+  basalt_embed_manifest(platform_vram_backing_test)
+  basalt_gpu_test(NAME platform_vram_backing_test COMMAND platform_vram_backing_test)
+
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)
@@ -443,6 +456,11 @@ if(BUILD_TESTING)
   # a refill of many slots from the mapped file, its pages in memory or not
   add_executable(expert_cache_refill_test tests/core/expert_cache_refill_test.cpp)
   target_link_libraries(expert_cache_refill_test PRIVATE model_qwen4exp_engine)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(expert_cache_refill_test PRIVATE BASALT_TEST_REFILL_FAILURE=1)
+    target_link_options(expert_cache_refill_test PRIVATE
+      -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
+  endif()
   basalt_gpu_test(NAME expert_cache_refill_test COMMAND expert_cache_refill_test)
   set_tests_properties(expert_cache_refill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)

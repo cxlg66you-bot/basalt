@@ -3,6 +3,7 @@
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "../../../kernels/cuda/mx_mma.cuh"
 #include "basalt/throw.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
@@ -350,7 +351,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     constexpr bool kCanTc = (F == KvFmt::Int8)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                             || (F == KvFmt::Fp8)
 #endif
         ;

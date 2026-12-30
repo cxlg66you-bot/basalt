@@ -132,6 +132,8 @@ struct Weights {
 enum class Drafter { None, Mtp, Block };
 
 struct Options {
+    std::string lptune_file;
+    float lptune_strength = 0.f;
     int64_t max_context = 0;            ///< cells each session holds
     int sessions = 1;
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
@@ -255,7 +257,7 @@ inline uint64_t kv_cell_bytes(const Geometry& g, int kv) { return kv_cell_parts(
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+uint64_t shared_bytes(const Geometry& g, const Options& o, bool multi_gpu = false);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP

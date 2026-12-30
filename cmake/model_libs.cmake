@@ -52,6 +52,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
+  src/models/qwen4exp/serve/lptune.cpp
   src/models/qwen4exp/serve/session.cpp
   src/models/qwen4exp/serve/session_info.cpp
   src/models/qwen4exp/serve/session_cells.cpp
@@ -68,6 +69,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
+  src/models/qwen4exp/cli/refusal.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 if(BUILD_TESTING AND BASALT_MTP_SLOT_CHECKS)
@@ -86,6 +88,9 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  if(BASALT_CUDA_CC LESS 90)   # (it has no kernels from sm_90 up)
+    list(APPEND _qwen4exp_kernel_archives prefill_f16)
+  endif()
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
@@ -120,6 +125,15 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_peer_deal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_peer_deal_test PRIVATE core_host warnings)
   basalt_cpu_test(NAME qwen4exp_peer_deal_test COMMAND qwen4exp_peer_deal_test)
+  add_executable(adaptive_swap_test tests/models/qwen4exp/serve/adaptive_swap_test.cpp)
+  target_include_directories(adaptive_swap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(adaptive_swap_test PRIVATE warnings)
+  basalt_cpu_test(NAME adaptive_swap_test COMMAND adaptive_swap_test)
+  add_executable(qwen4exp_read_ahead_list_test tests/models/qwen4exp/read_ahead_list_test.cpp)
+  target_include_directories(qwen4exp_read_ahead_list_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_read_ahead_list_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME qwen4exp_read_ahead_list_test COMMAND qwen4exp_read_ahead_list_test)
+
   add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
@@ -528,7 +542,10 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
+target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core dense_lptune warnings ${_gpu_runtime_target})
+add_library(dense_lptune STATIC src/models/qwen35/lptune_dense.cu)
+target_include_directories(dense_lptune PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(dense_lptune PUBLIC warnings ${_gpu_runtime_target})
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/block_meta.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})

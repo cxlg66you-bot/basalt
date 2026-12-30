@@ -78,6 +78,20 @@ void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
+enum class ParkRefusal : uint8_t { None = 0, Permanent = 1, HostRam = 2 };
+
+inline bool park_refusal_retryable(bool try_ram, basalt::core::AdmitCheck check) {
+    return try_ram && (check == basalt::core::AdmitCheck::BelowGuard || check == basalt::core::AdmitCheck::Short);
+}
+
+inline bool idle_park_refused_at(double idle_busy, double noted_busy, ParkRefusal refusal,
+                                 Clock::time_point refused_wall, Clock::time_point now, double retry_after_s) {
+    if (refusal == ParkRefusal::None || noted_busy != idle_busy) return false;
+    if (refusal != ParkRefusal::HostRam) return true;
+    if (refused_wall == Clock::time_point{} || retry_after_s <= 0.0) return false;
+    return std::chrono::duration<double>(now - refused_wall).count() < retry_after_s;
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -167,6 +181,8 @@ public:
     void finish_park_prefault(bool keep);
     bool shed_park_pool();
     void report_park_pool();
+    std::pair<long long, long long> trim(bool deep, const char* why);
+    long long trim_ram();
     size_t park_prefault_inflight_bytes() const;
     int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
@@ -368,6 +384,8 @@ public:
     void wake_park_prefault();
     void run_park_prefault();
     void release_park_heap();
+    /// What the RAM cache has pushed out goes to the disk tier. Until then no lookup finds it and no budget counts it.
+    void store_spilled();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
@@ -410,7 +428,7 @@ public:
     bool lookup_prompt_rows = false;
     bool lookup_full_series = false;
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                      const int32_t* drafts, int count, bool fields = false) const;
+                      const int32_t* drafts, int count, bool fields = false, int window = 0) const;
     // The next full series window may be shorter if the KV pages can hold fewer rows.
     bool series_continues(const basalt::model::ModelSession& session, const basalt::spec::SuffixDrafter& index,
                           size_t generated, int rows, int64_t pos, int64_t room, int32_t* out) const;
@@ -481,6 +499,7 @@ public:
     bool in_eof{};
     std::mutex ram_stop_mu{};
     std::string ram_stop_reason{};
+    std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_cgroup_avail{};
@@ -497,6 +516,8 @@ public:
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
+        bool lptune_edited = false;    ///< this reply's state already carries the LPTune edit
+        bool lptune_pending = false;   ///< the reply has tokens but the edit has not applied yet
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
         std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
@@ -507,6 +528,8 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        ParkRefusal park_refusal = ParkRefusal::None;
+        Clock::time_point park_refused_wall{};
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
@@ -564,6 +587,7 @@ public:
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         bool pend_limit = false;    ///< keep folded shared-prefix tail groups within round_rows(1)
+        double pend_read_ms = 0.0;   ///< ms spent reading deferred prompt tokens (w.reading), reported on BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;
@@ -641,6 +665,7 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    static constexpr double kParkRetrySeconds = 15.0;
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
@@ -659,6 +684,8 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    ParkRefusal solo_park_refusal = ParkRefusal::None;
+    Clock::time_point solo_park_refused_wall{};
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
     /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
     double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }

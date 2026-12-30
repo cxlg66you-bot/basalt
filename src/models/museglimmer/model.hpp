@@ -3,6 +3,7 @@
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
 // blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
+#include "basalt/kernels/zha.hpp"
 
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,7 @@ constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;
+inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval) {
@@ -45,7 +48,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
+    if (!lone || pack.geo.native || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
     return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 
@@ -96,12 +99,27 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
-/// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
+/// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale; or in native GGUF blocks.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    bool native() const { return type != 45; }
 };
+
+// A fixed address for each cached projection, including across replays of captured graphs.
+struct VisionCopy {
+    Mat* mat;
+    const void* host;
+    uint64_t bytes;
+};
+
+void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float* out, cudaStream_t st, bool norm = true);
+void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
+void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
+                   const kernels::wgemm::Workspace& ws, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -109,12 +127,17 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
+    Mat q, attn_gate, k, v;               ///< separate projections in a native pack
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// optional runtime directional ablation (--ablate): unit FP32 vectors [n_embd] and strengths applied to sublayer
+    /// outputs before post_attn / post_ffw
+    const float *ablate_attn = nullptr, *ablate_mlp = nullptr;
+    float ablate_attn_s = 0.0f, ablate_mlp_s = 0.0f;
 };
 
 // The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
@@ -241,6 +264,7 @@ public:
     std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
 
     const Pack& pack() const { return pack_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
@@ -270,6 +294,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }             ///< the card's weight bytes (the load log's figure)
+    uint64_t host_weight_bytes() const { return host_weight_bytes_; }
     uint64_t host_embedding_bytes() const { return host_embedding_bytes_; } ///< mapped pinned host bytes for token_embd (0 on card)
     int verify_rows() const { return cut_.split() ? split_rows_ : museglimmer::verify_rows(pack_, flags_, false); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
@@ -311,6 +336,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    mutable zha::Cache hierarchy_;
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
@@ -331,6 +357,9 @@ private:
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
+    std::set<std::string> mapped_;
+    uint64_t host_weight_bytes_ = 0;
+    std::vector<VisionCopy> mapped_copies_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
@@ -371,13 +400,14 @@ private:
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (em.native()) embedding_rows(em, tokens, rows, g.rms_eps, out, static_cast<cudaStream_t>(stream), norm);
+    else if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0, bool split = false);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -386,6 +416,7 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
+uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, uint64_t gran);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 /// A text-only split can use a prompt projection plane for the wide head between prompts. The main card of a `split` keeps
 /// its attention scratches and head rows apart.

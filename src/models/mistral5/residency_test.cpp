@@ -10,6 +10,7 @@ namespace {
 using basalt::models::mistral5::DecodePlan;
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
+using basalt::models::mistral5::automatic_vram_placement;
 using basalt::models::mistral5::single_window_graph_key;
 using basalt::models::mistral5::single_window_graph_keys;
 using basalt::models::mistral5::draft_graph_key;
@@ -273,6 +274,9 @@ int main() {
                 const uint64_t v = single_window_graph_key(keys, false, head, rows, 1), d = single_window_graph_key(keys, false, head, rows, 2);
                 check(v != a && v != b && d != a && d != b && d != v && v != single_window_graph_key(keys, true, head, rows, 1),
                       "single-window bit 15 distinguishes the two-stage head without collision");
+                const uint64_t s = single_window_graph_key(keys, false, head, rows, 0, true);
+                check(s != a && s != b && s != v && s != d && single_window_graph_keys(s) == keys,
+                      "single-window bit 17 distinguishes a window with filtered routes without collision");
                 check(single_window_graph_keys(a) == keys && single_window_graph_keys(b) == keys &&
                           single_window_graph_keys(v) == keys && single_window_graph_keys(d) == keys,
                       "single_window_graph_keys extracts exact keys bucket regardless of residency bit");
@@ -285,6 +289,14 @@ int main() {
     const auto b11 = make_batch_key(1024, true, true);
     check(b00 != b01 && b00 != b10 && b00 != b11 && b01 != b10 && b01 != b11 && b10 != b11,
           "batch keys are distinct across all (any_head, all_on_card) pairs");
+
+    // Automatic VRAM placement: only explicit VRAM/diagnostic overrides disable KV-tail lending;
+    // host-RAM budgeting (--resident-budget-gib) leaves automatic VRAM placement enabled.
+    check(automatic_vram_placement(0, false, -1, -1), "default placement is automatic");
+    check(!automatic_vram_placement(64, false, -1, -1), "explicit --expert-cache disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, true, -1, -1), "--diag-tier-frozen disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, false, 0, -1), "--diag-tier-vram disables automatic VRAM placement");
+    check(!automatic_vram_placement(0, false, -1, 0), "--diag-tier-ram disables automatic VRAM placement");
 
     std::printf(g_fail ? "FAIL (%d)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;

@@ -171,7 +171,7 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -546,6 +546,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS
 
 #include "gdn_segmented.cuh"
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
@@ -565,7 +566,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ, false, Add>(a, wab, t, lane, dt, sa, al, be, gh);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 }  // namespace
 }  // namespace basalt::kernels

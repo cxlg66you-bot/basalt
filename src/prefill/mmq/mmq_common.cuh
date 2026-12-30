@@ -186,6 +186,7 @@ struct ggml_cuda_type_traits;
         static constexpr int bs = sizeof(BLOCK);    \
     }
 
+MMQ_TYPE_TRAITS(GGML_TYPE_Q1_0, QK1_0, QR1_0, QI1_0, block_q1_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q2_0, QK2_0, QR2_0, QI2_0, block_q2_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q8_0, QK8_0, QR8_0, QI8_0, block_q8_0);
 MMQ_TYPE_TRAITS(GGML_TYPE_Q5_0, QK5_0, QR5_0, QI5_0, block_q5_0);
@@ -230,9 +231,12 @@ struct ggml_cuda_device_info {
 
 const ggml_cuda_device_info & ggml_cuda_info();
 
+constexpr int kMaxFixupElements = 128 * 128;
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
+    virtual bool reserve(size_t size) = 0;
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
 };

@@ -122,9 +122,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
   place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
   computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
-  error. On Linux the reads go around the OS file cache, so RAM serves better as the expert tier's
-  (`--resident-budget-gib`) than as file cache. A start with the free RAM to keep the whole file cached computes these
-  experts from there instead.
+  error. On Linux these reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache
+  every expert left in the file. A start with the free RAM to keep the whole file
+  cached computes these experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
@@ -163,8 +163,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card,
-  beside a peer, or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With any number of slots on one card,
+  or one slot beside a peer or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   Extra copies can speed up decode, but reclaiming their space for a long prompt can delay the first token.

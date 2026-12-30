@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include <filesystem>
 
 namespace basalt::models::qwen35 {
 
@@ -183,6 +184,19 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    if (req.lptune_strength > 0.f) {
+        if (moe_ || g.n_layers != 64 || g.n_embd != 5120 || g.gdn_v_heads != 48 ||
+            g.gdn_k_heads != 16 || g.gdn_state != 128 || g.gdn_layers() != 48 ||
+            req.gpus.cards.size() > 1) {
+            err = "LPTune requires Qwen3.8-27B on a single GPU";
+            return false;
+        }
+        // an empty file selects the adapter beside the pack, as the CLI and the flag reader do
+        o.lptune_file = req.lptune_file.empty()
+                            ? (std::filesystem::u8path(path).parent_path() / "lptune.safetensors").string()
+                            : req.lptune_file;
+        o.lptune_strength = req.lptune_strength;
+    }
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -366,7 +380,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // dense::size_kv_pool alone: the count its refusal names is the one a start with it holds
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o, req.gpus.cards.size() > 1) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                             (req.gpus.cards.size() < 2 ? 0
                              : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)

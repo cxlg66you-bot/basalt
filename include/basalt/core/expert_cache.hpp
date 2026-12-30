@@ -122,8 +122,8 @@ public:
     /// not have, which is the shape of error this project keeps paying for.
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
               void* zero_stream = nullptr);
-    /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
-    /// moves an expert to another layer's slot, so each slot keeps its first size).
+    /// slots of the given sizes, back to back (a native pack's blobs differ per layer; a tier that moves an expert to
+    /// another layer's slot checks that it fits, so each slot keeps its first size).
     bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
                     void* zero_stream = nullptr);
     /// Byte offset of each slot in the arena (null for uniform slots).
@@ -262,7 +262,9 @@ public:
     /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
     /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
     bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
-    bool sync_queued(std::string& err);
+    /// With `drain_on_failure`, confirm completion or retire before the caller can reuse the slots.
+    /// A failed stream wait still returns false after a successful device drain.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about

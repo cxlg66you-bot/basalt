@@ -4,6 +4,8 @@
 #include "prefix_anchor.hpp"
 #include "state.hpp"
 
+#include <span>
+
 namespace basalt::program::serve {
 
 class Request {
@@ -111,6 +113,7 @@ protected:
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
     void return_incoming();
+    void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
@@ -166,6 +169,8 @@ protected:
     /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
     bool turn_anchor{};
     int64_t root_at{};
+    /// `root_at` where the model saves that checkpoint inside a read (checkpoints_inside) and the read does not stop there, or -1.
+    int64_t root_inside{-1};
     int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
@@ -183,6 +188,8 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    /// The reply-boundary stop a pending LPTune replay waits for; the read shortcuts must not skip past it.
+    int64_t lptune_stop_at{-1};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};
@@ -193,9 +200,9 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
-    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    bool starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs);
     /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
-    HeldMeet meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
+    HeldMeet meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
@@ -238,6 +245,9 @@ protected:
     virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// The slot's LPTune edit marker, and a replay of the edit at a position; both false/empty off LPTune.
+    virtual bool lptune_marker() const { return false; }
+    virtual basalt::model::Result replay_lptune_at(int64_t) { return {}; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.

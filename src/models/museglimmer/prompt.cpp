@@ -2,16 +2,22 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/prompt_i8.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
@@ -30,6 +36,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 namespace mx = basalt::prefill::mxfp8;
+namespace i8 = basalt::prefill::i8;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -42,13 +49,20 @@ struct PromptPath::Carve {
         at += n * sizeof(T);
         return p;
     }
+    /// Where the drafter's matrix, cuBLAS workspace and activation would end.
+    size_t drafter_end(size_t E, size_t C) {
+        take<uint16_t>(E * E), take<uint8_t>(kBlasWorkspace), take<uint16_t>(C * E);
+        return at;
+    }
 };
 
+bool PromptPath::normed_input(int l) const { return m_->geo().native || mxa_ != nullptr || w8_ != nullptr || m_->layer(l).stq_qgkv.blob != nullptr; }
+
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                        size_t min_stage_bytes) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+                        size_t min_stage_bytes, bool split) {
+    const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
-    io_ = c.take<int32_t>(2 * C);
+    io_ = c.take<int32_t>(2 * kChunk);
     // Device KV expands in slices that fit the two idle projection outputs.
     // Host VMM needs full planes and may also alias two decode slots here.
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
@@ -65,6 +79,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
+    w8_ = nullptr, ws_ = nullptr, x8_ = h8_ = nullptr, g16_ = u16_ = nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
@@ -72,6 +87,20 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         h16_ = c.take<uint16_t>(C * F);
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
+    } else if (g.native) {
+        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
+        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
+        ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
+    } else if (!has_stq && prompt_i8()) {
+        w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
+        ws_ = c.take<float>(std::max({F, E, 2 * qd + 2 * kd}));
+        x8_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        h8_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) F));
+        // the SwiGLU's halves: over the attention's rows, and over the product's input and output rows (tmp_, mlp_), the one
+        // rounded to x8_ before the first half is written, the other written after the second is read
+        const size_t half = C * F * sizeof(uint16_t);
+        g16_ = half <= attn_pool_bytes ? reinterpret_cast<uint16_t*>(qp_) : c.take<uint16_t>(C * F);
+        u16_ = half <= 2 * stage_bytes_ ? reinterpret_cast<uint16_t*>(tmp_) : c.take<uint16_t>(C * F);
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -94,7 +123,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
+            const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;
+            stq_.u_gu = strips <= plane ? mlp_ : c.take<float>(strips);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -104,18 +135,23 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
+        // card has the next chunk's attention there then, and a later card keeps taps in wb_.
+        Carve dead{c.base, qp_at};
+        Carve& d = !split && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
+        wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
+        dact_ = d.take<uint16_t>(C * E);
+        zero_ = c.take<float>(2);
+        dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                           size_t min_stage_bytes) {
+                           size_t min_stage_bytes, bool split) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes, split);
     return c.at;
 }
 
@@ -167,6 +203,13 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
+    }
+    if (m.geo().native) {
+        mmq_ = std::make_unique<prefill::mmq::Context>();
+        if (!mmq_->reserve_fixup()) {
+            err = "cannot reserve GGUF prompt MMQ workspace";
+            return false;
+        }
     }
     if (use_draft) {
         cublasHandle_t h = nullptr;
@@ -259,7 +302,8 @@ bool PromptPath::unpark(std::string& err) {
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    const bool split = m_->cut().split();
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     const cudaError_t rc = cudaMalloc(&base_, c.at);
     if (rc != cudaSuccess) {
         cudaGetLastError();
@@ -278,25 +322,64 @@ bool PromptPath::unpark(std::string& err) {
         }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     base_bytes_ = c.at;
-    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (zero_) {
+        const float scalars[] = {0.0f, 1.0f};
+        if (cudaMemcpy(zero_, scalars, sizeof(scalars), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cannot initialize drafter projection scales";
+            return false;
+        }
+    }
     return true;
 }
 
-const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse) {
+    if (status == cudaSuccess) return;
+    const auto retire = [&](const char* pending, cudaError_t wait) {
+        try {
+            basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
+                               operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+        } catch (...) {
+            // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
+        }
+        core::end_engine(1);
+    };
+    (void) cudaGetLastError();
+    // The previous uploads may be on a different stream from this chunk.
+    if (reuse) {
+        if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+    }
+    // A refused copy or record can leave earlier work using the host and device buffers.
+    if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
+        (void) cudaGetLastError();
+        wait = cudaStreamSynchronize(st);
+        if (wait != cudaSuccess) retire("the prompt stream", wait);
+    }
+    throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+}
+
+const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
+    if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const size_t bytes = (size_t) rows * sizeof(*io_h_);
+    if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
+    check_stage(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaEventRecord(staged_, st), st, "completion record");
     return io_ + kChunk;
+}
+
+const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
+    return stage(nullptr, rows, pos0, st);
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
-    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
+    check_stage(cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st), st, "picture copy");
+    // Picture rows may be pageable and go away after the call.
+    check_stage(cudaStreamSynchronize(st), st, "picture copy wait");
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
 }
 
@@ -304,14 +387,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
                        int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    }
-    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const int32_t* pos = stage(tokens, rows, pos0, st);
     if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
         const adapter::Bank& bank = *m.adapters();
         embed_tokens(m, io_, rows, tmp_, st, false);
@@ -321,16 +397,19 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
         embed_tokens(m, io_, rows, x_, st);
     }
     for (const PictureRows& p : pics)
-        cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
-    const int32_t* pos = io_ + kChunk;
+        check_stage(cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4,
+                                   cudaMemcpyHostToDevice, st),
+                    st, "picture copy");
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
+    if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
+    else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
@@ -339,7 +418,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.native() ? zero_ + 1 : w.scale, wb, CUDA_R_16BF,
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
@@ -412,7 +491,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, tmp_, rows, E, g.rms_eps, st);
+        else if (normed_input(l)) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
@@ -499,6 +579,48 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
     };
     if (use_kv_prefetch) start_prefetch(next_global(l0));
+    const int grid = g.hierarchical ? prompt_chunk(g) : ((rows + 7) & ~7);
+    const int shift = g.hierarchical ? (int) (pos0 % grid) : 0;
+    int32_t* ids = ids_;
+    if (g.native) {
+        prefill::mmq::iota(ids_, grid + 1, st);
+        if (g.hierarchical && shift) {
+            prefill::mmq::iota(ids_ + grid, grid + 1, st);
+            ids += grid - shift;
+        }
+        cudaMemsetAsync(bounds_, 0, sizeof(int32_t), st);
+        cudaMemcpyAsync(bounds_ + 1, ids_ + (ids == ids_ ? grid : 2 * grid), sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
+    }
+    const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
+        // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
+        float* dst = packed && ld != mat.rows ? gate_ : y;
+        if (mat.type == 30) {
+            bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        } else {
+            namespace mmq = prefill::mmq;
+            if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
+            mmq::quantize(x, ids == ids_ ? nullptr : ids, q8_, mat.type, mat.K, mat.K, grid, st);
+            mmq::Product p;
+            p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
+            p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
+            p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids, p.total_rows = p.max_rows = grid;
+            p.dst = dst, p.ld_dst = packed ? mat.rows : ld;
+            mmq_->run(p, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
+        }
+        if (dst != y) {
+            const size_t width = mat.rows * sizeof(float);
+            if (cudaMemcpy2DAsync(y, ld * sizeof(float), dst, width, width, rows, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                throw std::runtime_error("museglimmer prompt: failed to interleave attention rows");
+        }
+    };
+    // y [rows][ld] = the int8 rows `act` of w.K values times w, FP32 or BF16
+    const auto w8a8 = [&](const Mat& w, const void* act, void* y, int64_t ld, i8::Epilogue epi) {
+        planes_to_i8(w.w, w.scale, w.rows, w.K, w8_, ws_, st);
+        const i8::Segment s{w8_, w.rows, y, ld, ws_};
+        i8::gemm_segmented(&s, 1, w.K, act, rows, epi, st);
+    };
     constexpr int kSlice = 2;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -508,11 +630,19 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        if (mx8) {
+        if (g.native) {
+            mul(w.q, tmp_, qg_, QG);
+            mul(w.attn_gate, tmp_, qg_ + qd, QG);
+            mul(w.k, tmp_, qg_ + 2 * qd, QG);
+            mul(w.v, tmp_, qg_ + 2 * qd + kd, QG);
+        } else if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
+        } else if (w8_) {
+            i8::quantize(tmp_, i8::In::F32, rows, E, E, x8_, st);
+            w8a8(w.qgkv, x8_, qg_, QG, i8::Epilogue::Store);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
@@ -564,30 +694,46 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_k = wb_;
                 a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
             }
-            if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
+            if ((mx8 || a4d_) && (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window))) {
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
                 a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
             }
         }
-        attn_prompt(a, rows, st);
+        if (g.hierarchical && !s.window)
+            zha::attend(m.hierarchy()[l], {pos, a.q, s.n_head, 1.f, a.out, nullptr, nullptr, nullptr,
+                                           a.gate, a.ld_gate}, rows, st);
+        else
+            attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
             p.dst = out, p.ld_dst = E;
             mx::run(p, st);
+        } else if (g.native) {
+            mul(w.o, att_, out, E);
+        } else if (w8_) {
+            i8::quantize(att_, i8::In::F32, rows, qd, qd, x8_, st);
+            w8a8(w.o, x8_, out, E, i8::Epilogue::Store);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
+        if (w.ablate_attn) ablate_sublayer(out, w.ablate_attn, w.ablate_attn_s, rows, E, st);
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
         const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
-        const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
+        const bool nvfp4_mlp = !g.native && !w8_ && !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
         if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+        if (g.native) {
+            bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
+            mul(w.gate, tmp_, gate_, F);
+            mul(w.up, tmp_, up_, F);
+            bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
+            mul(w.down, hidden_, mlp_, E);
+        } else if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product gu = one(w.gate_up, mxa_);
@@ -599,6 +745,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::run(dn, st);
         } else if (mlp_adapted) {
             adapted_mlp(l, rows, adapter, st);
+        } else if (w8_) {
+            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+            i8::quantize(tmp_, i8::In::F32, rows, E, E, x8_, st);
+            w8a8(w.gate, x8_, g16_, F, i8::Epilogue::StoreBF16);
+            w8a8(w.up, x8_, u16_, F, i8::Epilogue::StoreBF16);
+            swiglu_i8(g16_, u16_, h8_, rows, F, st);
+            w8a8(w.down, h8_, mlp_, E, i8::Epilogue::Store);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
@@ -610,9 +763,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+        if (w.ablate_mlp) ablate_sublayer(mlp_, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
+        const bool next_stq = (l + 1 < g.n_layers) && normed_input(l + 1);
         const bool moved = has(l, {At::Stream});
-        if (mx8 || next_stq) {
+        if (g.native || w8_ || mx8 || next_stq) {
             FfnEnd fe;
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
             if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;

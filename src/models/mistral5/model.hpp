@@ -115,6 +115,7 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    int fd() const { return fd_; }   ///< the pack's descriptor, for positional reads through the file cache
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }
@@ -347,6 +348,8 @@ private:
 constexpr const char* kv_name(KvFmt kv) { return kv == KvFmt::Fp8 ? "fp8" : "int8"; }
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --prompt-tight-staging: the prompt path may read with less expert staging than two whole layers.
+bool& prompt_tight_staging();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.

@@ -246,6 +246,10 @@ set_tests_properties(card_link_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1
 add_executable(staged_copy_test tests/core/staged_copy_test.cpp)
 target_include_directories(staged_copy_test PRIVATE include ${_gpu_include_directories})
 target_link_libraries(staged_copy_test PRIVATE core ${_gpu_runtime_target})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(staged_copy_test PRIVATE BASALT_TEST_STAGED_FAILURE=1)
+    target_link_options(staged_copy_test PRIVATE "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventRecord")
+endif()
 basalt_embed_manifest(staged_copy_test)
 basalt_cpu_test(NAME staged_copy_test COMMAND staged_copy_test)
 set_tests_properties(staged_copy_test PROPERTIES TIMEOUT 60)
@@ -775,6 +779,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
 endif()
 basalt_gpu_test(NAME kv_arena_cow_test COMMAND kv_arena_cow_test)
 set_tests_properties(kv_arena_cow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+add_executable(ple_q4_parity tests/kernels/ple_q4_parity.cpp)
+target_include_directories(ple_q4_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(ple_q4_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+basalt_cpu_test(NAME ple_q4_parity COMMAND ple_q4_parity)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates

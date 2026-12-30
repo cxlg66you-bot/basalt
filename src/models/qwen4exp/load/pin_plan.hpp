@@ -45,7 +45,7 @@ inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::
 inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots) {
     if (serve_bytes == 0) return 0;
     const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots);
-    if (pool < 2) return 0;
+    if (pool == 0) return 0;
     const uint64_t have = held / serve_bytes;
     return pool + 1 > have ? (pool + 1 - have) * serve_bytes : 0;
 }
@@ -178,6 +178,12 @@ inline bool auto_ple_in_ram(const AutoPleInputs& in) {
         !fits(*in.commit_available, in.table_bytes, in.expert_bytes, in.ram_reserve, in.margin_bytes))
         return false;
     return true;
+}
+
+/// Whether startup checks if file-backed experts overflow VRAM + RAM to the SSD. Tensor mode requires both ranks to
+/// hold every expert half in VRAM (aborting startup otherwise), so routed experts never spill to the SSD.
+inline bool check_file_tier_ssd_warning(uint64_t model_bytes, bool mmap_experts, bool tp_active) {
+    return model_bytes > 0 && mmap_experts && !tp_active;
 }
 
 }  // namespace basalt::models::qwen4exp::generate

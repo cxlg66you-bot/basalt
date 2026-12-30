@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -270,7 +271,9 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    const auto& fmt = basalt::kernels::cpu::expert_layout().fmt;
+    return src && fused::built() && !fused_ring() && fp4_every_layer() && !fmt.empty() &&
+           fp4::batch_supported(fmt[0].n_embd, fmt[0].n_ff) && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
@@ -295,7 +298,8 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t qt = (size_t) std::min<int64_t>((int64_t) T, FP4_MIN_TOKENS - 1);
         const size_t gr = group_rows_cap(T);
         const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +
-                             al256(3 * (size_t) (n_expert + 1) * sizeof(int32_t));
+                             al256(3 * (size_t) (n_expert + 1) * sizeof(int32_t)) +
+                             fp4::map_bytes((int64_t) (T * K), (int) n_expert);
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
@@ -370,6 +374,7 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.tile_off = (int32_t*) g;
     p.blk_off = p.tile_off + (n_expert + 1);
     p.blk_gate = p.blk_off + (n_expert + 1);
+    p.map = g + al256((size_t) (3 * (n_expert + 1)) * 4);
     return p;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
@@ -447,7 +452,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    m.cap = basalt::kernels::qsa_selection_capacity(s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     m.qsa_bf16 = qsa_bf16_layout(ss, s, m.cap);
     {
@@ -558,6 +563,19 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        m.loop_anchor = o.take<float>(T * D, ok);
+        m.loop_mprev = o.take<float>(T * D, ok);
+        m.loop_m0 = la.loopcd_omega() != 0.0f ? o.take<float>(T * D, ok) : nullptr;
+        m.loop_cat16 = o.take<uint16_t>(T * 2 * D, ok);
+        m.loop_mid = o.take<float>(T * (size_t) la.rank(), ok);
+        m.loop_mid16 = o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        m.loop_delta = o.take<float>(T * D, ok);
+        m.loop_rms = o.take<float>(T * 2 * HC, ok);
+    } else {
+        m.loop_anchor = m.loop_m0 = m.loop_mprev = m.loop_mid = m.loop_delta = m.loop_rms = nullptr;
+        m.loop_cat16 = m.loop_mid16 = nullptr;
+    }
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -632,13 +650,13 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     if (tp) { f(T * N); f(3 * T * K + 4); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
-    if (g.native_dense) f(native_floats());
+    if (g.native_dense || g.bf16_dense) f(native_floats());
     if (g.adapter_rank > 0) f(adapter_floats(g, T));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
@@ -658,6 +676,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        f(T * D);
+        f(T * D);
+        if (la.loopcd_omega() != 0.0f) f(T * D);
+        o.take<uint16_t>(T * 2 * D, ok);
+        f(T * (size_t) la.rank());
+        o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        f(T * D);
+        f(T * 2 * HC);
+    }
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;

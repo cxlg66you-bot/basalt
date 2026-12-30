@@ -2,6 +2,7 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
@@ -48,8 +49,7 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 
 bool automatic_placement(const model::LoadRequest& req) {
-    return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
-           req.diag_tier_ram < 0;
+    return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
 }
 
 bool automatic_copies(const model::LoadRequest& req) {
@@ -99,10 +99,11 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
     // the main card only when RAM falls short, and those placements keep the tier's lend guards),
     // so the same lendable tail applies there; the temporary decode copies gated by
-    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
+    // automatic_copies stay single-card only. One card shares the tail across all slots.
+    // The peer VMM probe runs last, inside the slot/context
     // guards, so ineligible starts never touch the device.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
+    if (context > kDefaultContext && (automatic_copies(req) || (z.slots == 1 && peer_auto && vmm_lazy_ok(req))))
         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
@@ -213,6 +214,10 @@ bool Mistral5Model::experts_off() const {
     return tp2_ ? (tp_experts_ && tp_experts_->off_card()) : (experts_ && experts_->off_card());
 }
 
+bool& prompt_tight_staging() {
+    static bool on = false;
+    return on;
+}
 std::string& draft_vocab_file() {
     static std::string path;
     return path;
@@ -429,6 +434,10 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    if (sf > g.widest_product()) {
+        err = b + "shexp_up is wider than the products' scratch";
+        return false;
+    }
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
@@ -463,6 +472,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
+    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // multi-card implementation and testing is left for future work
+        return fail("--route-tail-skip runs on one card");
+    if (req.route.tail_skip >= g.n_used)
+        return fail("--route-tail-skip: R must be 1.." + std::to_string(g.n_used - 1) + " (the pack routes " + std::to_string(g.n_used) +
+                    " experts per token)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -476,8 +490,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return fail("cannot open " + path);
+    fd_ = platform::duplicate_fd(pack_.file.file()->fd());
+    if (fd_ < 0) return fail("cannot duplicate the descriptor for " + path);
     const int file = reads.file_fd(fd_);
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;
@@ -569,7 +583,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
     for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+        if (el.gu_type == 39 && el.d_type == 39 &&
+            el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
@@ -691,6 +706,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.route_tail_skip = req.route.tail_skip;   // the tier holds the table of what the cards hold, and the counters
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
@@ -711,7 +727,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    bool all_mxfp4 = g.n_moe <= (int) pack_.experts.size();
+    for (int l = 0; all_mxfp4 && l < g.n_moe; ++l)
+        all_mxfp4 = pack_.experts[(size_t) l].gu_type == kTypeMxfp4 && pack_.experts[(size_t) l].d_type == kTypeMxfp4;
+    if (all_mxfp4 && slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&

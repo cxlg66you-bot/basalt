@@ -77,7 +77,7 @@ if(BUILD_TESTING)
   add_executable(prefill_layout_test tests/models/qwen4exp/prefill/prefill_layout_test.cpp)
   target_include_directories(prefill_layout_test PRIVATE src)
   target_link_libraries(prefill_layout_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
-  foreach(_mode nvfp4 mixed kquant fused q2)
+  foreach(_mode nvfp4 nvfp4-a3b mixed kquant fused q2)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
@@ -156,11 +156,29 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_q_test COMMAND prefill_hc_up_mix_q_test --no-bench)
   set_tests_properties(prefill_hc_up_mix_q_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_fp4_test tests/models/qwen4exp/prefill/prefill_fp4_test.cpp)
+  target_link_libraries(prefill_fp4_test PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_fp4_test COMMAND prefill_fp4_test --no-bench)
+  set_tests_properties(prefill_fp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the flat batch on the FP8 tensor cores (sm_89) against a double-precision product
+  add_executable(moe_fp8_ada_parity tests/prefill/moe_fp8_ada_parity.cpp)
+  target_link_libraries(moe_fp8_ada_parity PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp8_ada_parity COMMAND moe_fp8_ada_parity 2048 1)
+  set_tests_properties(moe_fp8_ada_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+endif()
+if(BUILD_TESTING)
   # the TMA dense W4A4 product against a double reference, rows bitwise at any chunk length; --bench for TFLOP/s
   add_executable(fp4_dense_tma_test tests/kernels/fp4_dense_tma_test.cpp)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp4_dense_tma_test COMMAND fp4_dense_tma_test)
   set_tests_properties(fp4_dense_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the NVFP4 expert product below sm_100: every scale and code, a double reference, frozen bits, rows at any chunk length
+  add_executable(moe_fp4_ada_test tests/kernels/moe_fp4_ada_test.cpp)
+  target_link_libraries(moe_fp4_ada_test PRIVATE prefill_fp4 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp4_ada_test COMMAND moe_fp4_ada_test)
+  set_tests_properties(moe_fp4_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   # the NVFP4 expert batch on the TMA kernels at 2048 / 512 against CPU references, rows bitwise under another routing
   add_executable(moe_fp4_tma_test tests/kernels/moe_fp4_tma_test.cpp)
   target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
@@ -173,13 +191,6 @@ if(BUILD_TESTING)
   target_link_libraries(silu_parity PRIVATE ${_gpu_runtime_target})
   basalt_gpu_test(NAME silu_parity COMMAND silu_parity)
   set_tests_properties(silu_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  add_executable(prefill_fp4_test tests/models/qwen4exp/prefill/prefill_fp4_test.cpp)
-  target_link_libraries(prefill_fp4_test PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
-  basalt_gpu_test(NAME prefill_fp4_test COMMAND prefill_fp4_test --no-bench)
-  set_tests_properties(prefill_fp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-endif()
-endif()
-if(BUILD_TESTING)
   add_executable(native_expert_parity
     tests/kernels/native_expert_parity.cpp
     tests/kernels/native_expert_parity_cpu.cpp
@@ -258,7 +269,13 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
-  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant and IQ4_XS pairs of Qwen4-35B-A3B GGUFs, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_gsq COMMAND dec_moe_parity --a3b-gsq)   # the i-quant pairs of the GSQ-RCO GGUFs
+  # the prompt path's product against a projection kept as BF16
+  add_executable(prefill_bf16_proj_test tests/models/qwen4exp/prefill/prefill_bf16_proj_test.cpp)
+  target_link_libraries(prefill_bf16_proj_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_bf16_proj_test COMMAND prefill_bf16_proj_test --no-bench)
+  set_tests_properties(prefill_bf16_proj_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   basalt_gpu_test(NAME dec_moe_parity_a3b_exl3 COMMAND dec_moe_parity --a3b-exl3)   # the peer's EXL3/STQ product vs the grouped kernels and a CPU reference
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
@@ -318,6 +335,13 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_rows_parity COMMAND exl3_rows_parity)
   set_tests_properties(exl3_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(expert_tier_fetch_rows_parity tests/kernels/expert_tier_fetch_rows_parity.cpp)
+  target_include_directories(expert_tier_fetch_rows_parity PRIVATE include ${_gpu_include_directories})
+  target_compile_definitions(expert_tier_fetch_rows_parity PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(expert_tier_fetch_rows_parity PRIVATE expert_tier kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_embed_manifest(expert_tier_fetch_rows_parity)
+  basalt_gpu_test(NAME expert_tier_fetch_rows_parity COMMAND expert_tier_fetch_rows_parity)
+  set_tests_properties(expert_tier_fetch_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)

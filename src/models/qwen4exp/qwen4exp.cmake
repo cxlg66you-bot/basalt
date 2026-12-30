@@ -15,6 +15,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa.cu
   src/models/qwen4exp/kernels/native_gr_norm.cu
   src/models/qwen4exp/kernels/native_moe.cu
+  src/models/qwen4exp/kernels/lptune.cu
   src/models/qwen4exp/kernels/native_gdn.cu
   src/models/qwen4exp/kernels/native_gr_postops.cu
   src/models/qwen4exp/kernels/native_router.cu
@@ -59,6 +60,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/dflash2_tap.cu
   src/models/qwen4exp/kernels/tp_qwen4.cu
+  src/models/qwen4exp/kernels/loop_ops.cu
 )
 if(BASALT_BUILD_BENCH)   # the benches' phase-time instances of mid_chain and hc_fused (include/basalt/kernels/stamps.hpp)
   target_compile_definitions(model_qwen4exp_kernels PUBLIC BASALT_KERNEL_STAMPS)
@@ -149,6 +151,7 @@ if(BUILD_TESTING)
       src/models/qwen4exp/decode/mtp/draft.cpp
       src/models/qwen4exp/decode/mtp/lifecycle.cpp
       src/models/qwen4exp/decode/mtp/slots.cpp
+      src/models/qwen4exp/serve/lptune.cpp
       src/models/qwen4exp/serve/session.cpp
       PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
   endif()

@@ -620,19 +620,25 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             }
             if (d.lc_rank) {
                 // Only the correction depends on the previous token. Share the target head read across the block.
-                if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
+                if (j == 0) {
+                    bk::native_quantize_q8_1(p.z, p.act_q8, E, p.n, st);
+                    bk::native_mmvq(w.head_type, w.head_q8, p.act_q8, p.logits, E, d.vocab, p.n, st);
+                }
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
                 bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
                 if (sampled_chance && need) {
                     // need already consumed the raw confidence. Reuse its buffers for the winner's probability.
                     if (!bk::sample_greedy_top_prob(p.delta, 1, d.vocab, nullptr, p.pick, p.craw, st)) {
-                        why = "dfly: corrected top probability unavailable";
-                        return false;
+                        bk::SamplerParams greedy;
+                        greedy.greedy = true;
+                        bk::sample_tokens(p.delta, 1, d.vocab, nullptr, 0, greedy, p.pick, st);
+                        bk::row_top_prob(p.delta, 1, d.vocab, p.pick, p.craw, st);
                     }
                     cudaMemcpyAsync(p.h_conf, p.craw, sizeof(float), cudaMemcpyDeviceToHost, st);
                 } else if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
-                    why = "dfly: corrected greedy selection unavailable";
-                    return false;
+                    bk::SamplerParams greedy;
+                    greedy.greedy = true;
+                    bk::sample_tokens(p.delta, 1, d.vocab, nullptr, 0, greedy, p.pick, st);
                 }
             } else {
                 bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);

@@ -325,10 +325,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
-    // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
+    // The STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
     if (prefillp::stq_file_reader_allowed(cards(), s.gpus.mode != program::GpuMode::One, all_stq) && s.share_stride) {
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
-        s.keep_direct = core::current_device_integrated();
+        s.keep_direct = cards() == 1 && core::current_device_integrated();
         s.shared_direct = s.keep_direct && sessions() == 1 && s.expert_cache > 0;
         if (s.shared_direct) s.prompt_admit_margin = 1;
     }
@@ -490,13 +490,25 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
         return false;
     }
     const uint64_t n_embd = t->shape[0];
+    if (n_embd != (uint64_t) pack_.geo.n_embd) {
+        err = "token_embd.weight width does not match model geometry";
+        return false;
+    }
     if (token < 0 || (uint64_t) token >= t->shape[1]) {
         err = "token id out of range";
         return false;
     }
     const bool q8 = t->type == 8, bf16 = t->type == 30;
+    if ((q8 && n_embd % 32 != 0) || (!bf16 && !q8 && n_embd % 256 != 0)) {
+        err = "token_embd.weight width is not block-aligned";
+        return false;
+    }
     const uint64_t q5_block = 176;
     const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
+    if (row_bytes == 0 || row_bytes > t->bytes || (uint64_t) token > (t->bytes - row_bytes) / row_bytes) {
+        err = "token_embd.weight row is outside the tensor bounds";
+        return false;
+    }
     std::vector<uint8_t> row(row_bytes);
     if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
         err = "cannot read the embedding row";

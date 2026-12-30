@@ -32,7 +32,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +109,10 @@ public:
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
     void each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
                                                               const std::vector<ConversationImageKey>&)>& f) const;
+
+    /// Indexed checkpoint prefixes shorter than the live end. The tokens and pictures are borrowed for the callback.
+    void each_checkpoint(uint64_t adapter, const std::function<void(std::span<const int32_t>,
+                                                                    const std::vector<ConversationImageKey>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -220,7 +226,7 @@ private:
     /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    Entry& place_locked(std::unique_ptr<Entry> e);
+    void stamp_entry_locked(Entry& e);
     void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);
@@ -317,6 +323,13 @@ ConversationSource conversation_image_source(const SavedConversation& image);
 /// The 64-bit hash the store's identity and file checks use (XXH64's rounds).
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed);
 /// `seed` hashed on with a file's size and samples of its bytes: what names the model file in a store's identity.
+/// The samples are 16 windows of 64 KiB spread over the file, so bytes between the windows go unhashed once the
+/// file is large enough for them.
 uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed);
+/// `seed` hashed on with a file's size and every one of its bytes, in fixed-size chunks: an identity must not miss
+/// a byte of what it names (a bank, whose contents steer the state the identity guards), so this hashes the whole
+/// file where conversation_store_hash_file only samples it. A file whose size cannot be read, opened, or read to
+/// its end has no identity: the result is empty rather than a hash of the part that was read.
+std::optional<uint64_t> conversation_store_hash_file_full(const std::string& path, uint64_t seed);
 
 }  // namespace basalt::core

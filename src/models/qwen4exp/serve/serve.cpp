@@ -50,6 +50,7 @@ int Engine::init_slots() {
     for (Chain& c : chains_) c.commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
+    solo_cum_ = basalt::core::DraftCumAdapt(draft_table());
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;
@@ -330,7 +331,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
-        e_.size_tp_vision();
+        e_.size_vision();
     }
     return {};
 }

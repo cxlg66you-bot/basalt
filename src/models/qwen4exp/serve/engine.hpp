@@ -14,6 +14,7 @@
 #include "reading_claims.hpp"
 #include "beside_mail.hpp"
 #include "tier_rank.hpp"
+#include "adaptive_swap.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -172,6 +173,9 @@ public:
 private:
     friend class Session;
     friend class PromptRead;
+    float* lptune_weights_ = nullptr;
+    bool load_lptune(std::string& error);
+    bool edit_response(int slot, const basalt::model::DecodeRequest& request, std::string& error);
     using Context::o;
     using Context::model_file;
     using Context::err;
@@ -231,10 +235,6 @@ private:
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
-    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
-    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
-    // else allocates meanwhile.
-    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -317,9 +317,12 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};
+    int xq_pools = 0;                  // how many expert sizes the pack has, when layers of one size share their slots on one card (else 0)
+    std::vector<int32_t> xq_pool_of;   // each layer's size, 0 .. xq_pools - 1
+    int64_t xq_win_ = 0;               // the window count at the last round
+    std::vector<int32_t> ahead_res_;   // rank_ahead: the residency once the copies in flight have landed
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
@@ -339,6 +342,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
     std::vector<uint8_t> xq_copy_ok{};
+    std::vector<uint8_t> xq_evict_ok{};
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
@@ -384,7 +388,7 @@ private:
     void vis_table_shift(int32_t off);
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
-    void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
+    void size_vision();   ///< snapshot the room for image encodes after startup allocations
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_loan_return(std::string& e);
@@ -394,6 +398,7 @@ private:
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
+    int vis_cache_limit = 0;  ///< outside tensor mode: refit only canvases that exceed the entire main cache
     void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
     void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
     size_t aux_vis_bytes = 0;
@@ -529,6 +534,18 @@ private:
         if (ba_job) ba_thr.join();
         ba_job = false;
     }
+    // Lazy double-buffered pinned staging for pageable adaptive swaps so ba_thr never issues pageable DMA beside live windows.
+    static constexpr int kAdaptStageSlots = 32;
+    uint8_t* adapt_stage_{};
+    size_t adapt_stage_stride_{};
+    int adapt_stage_slots_{};
+    bool adapt_stage_tried_{};
+    cudaEvent_t adapt_stage_ev_[2]{};
+    bool adapt_stage_busy_[2]{};
+    bool ensure_adapt_stage();
+    void release_adapt_stage();
+    void wait_adapt_stage_bank(int bank);
+    void record_adapt_stage_bank(int bank);
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};
@@ -560,8 +577,8 @@ private:
     void rank_ahead();
     bool adapt();
     void xq_settle();
-    bool xq_round();
-    bool xq_advance(bool wait);
+    bool xq_round(bool defer_copies = false);
+    bool xq_advance(bool wait, bool defer_copies = false);
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
@@ -580,6 +597,8 @@ private:
     basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
+    void vram_commit_sweep();
+    size_t vram_sweep_used = 0;   // the device's used memory at the last commit sweep
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
@@ -778,7 +797,7 @@ private:
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                       const basalt::model::ModelSession* const* idle, int n_idle);
-    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
+    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk, int64_t tokens);   ///< no result if ownership is unavailable
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     /// each card's KV floor pages no session maps (its reservoir's free pages)
@@ -851,6 +870,7 @@ private:
     int init_prompt();
     int init_verify();
     int init_tiers();
+    void share_slots();
     int init_memory();
     int capture_windows();
 };

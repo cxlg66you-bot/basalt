@@ -17,6 +17,9 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf NEMOCHONK-IQ3_XXS.gguf --mmproj mmproj-BF16.gguf --drafter mtp-MXFP4.gguf --out MODEL.basalt
+    python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --no-vision --out TEXT.basalt
+    python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --hf-dir MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--workers N]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
@@ -52,7 +55,7 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      experts) likewise to Q6_K or Q8_0, and BF16 where the checkpoint has BF16. Each form goes to Q6_K
                      where rows are whole 256-value blocks, Q8_0 elsewhere and for the output head and token embedding;
                      the other tensors keep BF16 or become F32/F16 as the engine reads them; the n-gram table (FP8
-                     code x scale, or BF16) as Q8_0, or as IQ4_NL with --ple-q. The GGUF metadata and the tokenizer come from the
+                     code x scale, or BF16) as Q8_0, or as IQ4_NL or BF16 with --ple-q. The GGUF metadata and the tokenizer come from the
                      checkpoint's files.
                      Model Optimizer's FP4-Local layout is read too: the shards in tensors/, expert scales as CSF stream
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1
@@ -73,7 +76,9 @@ From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
 From a Qwen4-MoE checkpoint (no --sections-from; the Qwen4-Exp architecture at the widths of its config.json)
   --checkpoint DIR   the same NVFP4 safetensors layout as above (transformers' tensor names, per-expert NVFP4 matrices, BF16
                      dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards). The pack has no drafter or vision
-                     sections; the architecture is qwen4exp, its widths come from the metadata.
+                     sections; the architecture is qwen4exp, its widths come from the metadata. The n-gram table is Q8_0
+                     by default, IQ4_NL or BF16 (kept as stored, never requantized) with --ple-q; an NVFP4-source table
+                     stays Q8_0 regardless of --ple-q.
 
 From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
   --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's
@@ -227,7 +232,11 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
-    return GGUFFile(first_gguf).metadata.get("general.architecture")
+    import struct
+    try:
+        return GGUFFile(first_gguf).metadata.get("general.architecture")
+    except (ValueError, KeyError, struct.error, OSError) as exc:
+        die(f"{first_gguf}: invalid GGUF header: {exc}")
 
 
 def source_tensors(model: S.SourceModel, own_sections=()):
@@ -390,9 +399,32 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            gguf_parts = []
+            gguf_meta = []
+            q8_records = []
+            for name, src, off, size, tensor in tensors:
+                if a.compat_bf16 and arch.needs_q8_proj(name, tensor.type_name, tensor.shape):
+                    q8_nb = (tensor.elements // 32) * 34
+                    if dry:
+                        gguf_parts.append((src, 0, q8_nb))
+                        gguf_meta.append(("Q8_0", 8, q8_nb))
+                    else:
+                        try:
+                            q8_bytes, rec = S.q8_0_tensor(model.bytes(name), tensor.type_name)
+                        except ValueError as e:
+                            die(f"{name}: {e}")
+                        q8_path = Path(tmp) / f"q8_{len(q8_records)}.bin"
+                        q8_path.write_bytes(q8_bytes)
+                        gguf_parts.append((q8_path, 0, len(q8_bytes)))
+                        q8_records.append({"name": name, "shard": Path(src).name, **rec})
+                        gguf_meta.append(("Q8_0", 8, len(q8_bytes)))
+                else:
+                    gguf_parts.append((src, off, size))
+                    gguf_meta.append((tensor.type_name, tensor.type_id, size))
+            offs = w.add_parts("gguf", gguf_parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            tensor_meta = dict(zip((x[0] for x in tensors), gguf_meta))
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -498,10 +530,10 @@ def convert(a) -> None:
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
-                "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "tensors": {**{n: {"type": tensor_meta[n][0], "type_id": tensor_meta[n][1], "shape": [int(d) for d in t.shape],
+                                   "bytes": tensor_meta[n][2], "offset": tensor_offsets[n]}
+                               for n, _, _, _, t in tensors}, **own_entries},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + q8_records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
@@ -582,6 +614,9 @@ def warn_unofficial():
 def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
+    if a.engram and (not a.gguf or a.checkpoint or a.into or not Path(a.gguf[0]).is_file()
+                     or source_architecture(Path(a.gguf[0])) != "hy_v4_flash"):
+        ap.error("--engram requires a Hy4.1-flash GSQ-RCO --gguf")
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
@@ -664,7 +699,12 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
+            meta = json.loads(ModelFile(a.verify).read("meta"))
+            if (meta.get("quantized_from") or {}).get("source") == "GSQ-RCO GGUF" and meta.get("arch") == "hy4flash":
+                import hy4flash_gguf
+                ok = hy4flash_gguf.verify(a.verify, a.gguf, a.engram, min(a.workers, 4))
+            else:
+                ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -797,6 +837,31 @@ def main():
         if not a.mmproj and not a.no_vision:
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
+        return
+    src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "hy_v4_flash":
+        import hy4flash_gguf
+        if hy4flash_gguf.is_hy4flash_quant_gguf([Path(p) for p in a.gguf], a.engram):
+            if a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark or a.experts_q5k is not None:
+                ap.error("Hy4.1-flash GSQ-RCO uses the source experts and an optional DFly drafter")
+            hy4flash_gguf.build(a, Job, source_record, die)
+            return
+    if src_arch == "nemochonk":
+        if (a.dry_run or a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark
+                or a.dfly or a.head or a.compat_bf16 or (a.no_vision and a.mmproj)
+                or (a.hf_dir and (a.mmproj or a.drafter))):
+            ap.error("nemochonk takes optional --mmproj and --drafter GGUFs or --hf-dir, with --no-vision excluding --mmproj")
+        for path in (a.mmproj, a.drafter):
+            if path and not Path(path).is_file():
+                ap.error(f"missing input: {path}")
+        import checkpoint_mistral5 as M5
+        M5.build(a, Job, fingerprint, die, source_paths(a.gguf))
+        return
+    if src_arch == "muse-glimmer":
+        if len(a.gguf) != 1 or a.sections_from or a.dry_run or a.mtp_source or a.compat_bf16 or a.head or a.dfly or a.dspark or (a.mmproj and a.no_vision):
+            ap.error("Muse Glimmer needs one --gguf, optional --drafter and --mmproj, and --out")
+        import museglimmer_gguf
+        museglimmer_gguf.build(a, Job, fingerprint, die)
         return
     if a.dfly or a.experts_q5k is not None:
         ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")

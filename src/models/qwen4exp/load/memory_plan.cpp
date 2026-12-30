@@ -32,6 +32,7 @@
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "tensor_budget.hpp"
@@ -454,6 +455,13 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
     k.n_vocab = (int64_t) es->items[1].u64();
+    // Startup checks an explicit vocabulary even when speculation is off.
+    if (!o.draft_vocab.empty()) {
+        std::string vocab_error = k.n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+        if (vocab_error.empty() && !core::draft_list_read(o.draft_vocab, k.n_vocab, k.srcs.mtp_draft_vocab, vocab_error))
+            vocab_error = vocab_error.empty() ? "cannot be read" : vocab_error;
+        if (!vocab_error.empty()) return refuse("--draft-vocab " + o.draft_vocab + ": " + vocab_error);
+    }
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
@@ -647,6 +655,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(srcs.dflash2.bytes - 2 * k.dflash2_book);
         c.workspace += k.dflash2_all - srcs.dflash2.bytes;
         p.host.pinned += 2 * k.dflash2_book;
+    }
+    // the LPTune adapter the start uploads once (load_lptune), counted so the cache sizing sees it; the loader's
+    // geometry and single-GPU checks run whenever the flag is on, also at zero strength, as load_lptune does
+    if (o.lptune) {
+        if (g.n_layers != 40 || g.n_embd != 2048 || g.qsa_interval != 4 || g.ssm_v_heads != 32 || g.ssm_k_heads != 16 ||
+            g.ssm_state_size != 128 || g.n_expert != 256 || g.n_gdn_layers() != 30 || n_cards != 1 || peer || split) {
+            p.reason = "LPTune requires Qwen4-35B-A3B on a single GPU";
+            return;
+        }
+        if (o.lptune_strength > 0.f)
+            c.weights += core::cuda_malloc_bytes((uint64_t) 30 * 32 * 128 * (128 + 1) * sizeof(float));
     }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor

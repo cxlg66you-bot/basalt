@@ -622,11 +622,11 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     switch (s.n) {
     case 1:
         bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, 0LL);
         break;
     case 2:
         bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, 0LL);
         break;
     case 3: {
         // A multi-row scan keeps two sets of inputs live. Four warps per
@@ -634,15 +634,15 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         constexpr int W = 4;
         if (rows > 1)
             bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
-                           state, state_out, rows, s.heads, out);
+                           state, state_out, rows, s.heads, out, 0LL);
         else
             bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                           s.heads, out);
+                           s.heads, out, 0LL);
         break;
     }
     case 4:
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, 0LL);
         break;
     default: basalt::throw_runtime("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
@@ -682,6 +682,23 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
 void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
     if (rows <= 0) return;
+#if BASALT_CUDA_CC < 90
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int warps = s.heads * kGdpV;
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
+    switch (s.n) {
+    case 1: bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out, ld); break;
+    case 2: bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out, ld); break;
+    case 3:
+        if (rows > 1) bk::launch_pdl(gdp_scan_kernel<3, 4>, dim3((warps + 3) / 4), dim3(4 * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out, ld);
+        else bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out, ld);
+        break;
+    case 4: bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out, ld); break;
+    default: basalt::throw_runtime("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_prompt");
+    return;
+#else
     const cudaStream_t st = (cudaStream_t) stream;
     // Share each staged query, key and record across twice as many values when two blocks per head fill the device.
     int dev = 0, sms = 0;
@@ -705,6 +722,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
     if (wide) go.template operator()<8>();
     else go.template operator()<4>();
     check("gdp_scan_prompt");
+#endif
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
