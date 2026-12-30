@@ -167,7 +167,11 @@ template <bool Q8, bool GATE, bool BF> constexpr auto union_attn() {
     if constexpr (Q8 && kIntegerQk) return union_attn_i8_kernel<GATE, BF>;
     else return union_attn_kernel<Q8, GATE, BF>;
 }
+#if BASALT_CUDA_CC < 90
 template <bool Q8> constexpr int kUnionSmem = Q8 && kIntegerQk ? (int) sizeof(UnionI8Smem) : (int) sizeof(UnionSmem<Q8>);
+#else
+template <bool Q8> constexpr int kUnionSmem = (int) sizeof(UnionSmem<Q8>);
+#endif
 template <bool Q8, bool GATE, bool BF>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
