@@ -1,4 +1,5 @@
 // src/models/dory2/matrix.hpp - a linear layer's weights as stored: BF16, NVFP4 or MXFP8 (ggml types). No CUDA.
+// The token embedding may also be a ggml K-quant (Q5_K/Q6_K) for a smaller pack; the embedding lookup kernel decodes it.
 #pragma once
 
 #include <cstddef>
@@ -12,6 +13,9 @@ inline constexpr int kTypeMxfp8 = 46;   ///< ggml blocks of 128 values, 132 byte
                                         ///< value 32 s + j is qs[32 s + j] * 2^(d[s] - 127)
 inline constexpr int kTypeNvfp4 = 40;   ///< ggml blocks of 64 values, 36 bytes: four E4M3 scale bytes d[s], then qs[32] E2M1; value
                                         ///< 16 s + j is d[s] times the low (j < 8) or high nibble of qs[8 s + j % 8]
+inline constexpr int kTypeQ5K = 13;     ///< ggml Q5_K: 256 values in 176 bytes; token embedding only
+inline constexpr int kTypeQ6K = 14;     ///< ggml Q6_K: 256 values in 210 bytes; token embedding only
+inline constexpr int kTypeIq4Nl = 20;   ///< ggml IQ4_NL: 32 values in 18 bytes; token embedding only
 inline constexpr int kTypeNvfp4Planes = 45;   ///< the same values in the window GEMM's planes, on the device only
 inline constexpr int kTypeMxfp8Planes = 47;   ///< the same values in the window GEMM's MXFP8 planes (E4M3 codes, then bf16
                                               ///< scales per 32 values), on the device only

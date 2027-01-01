@@ -6,6 +6,7 @@
 #include "models/dory2/matrix.hpp"
 #include "models/dory2/pack.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -24,7 +25,9 @@ struct LayerWeights {
 
 struct Weights {
     std::vector<LayerWeights> layers;
-    const uint16_t* embd = nullptr;
+    const void* embd = nullptr;
+    int embd_type = kTypeBf16;
+    size_t embd_row_bytes = 0;
     Matrix head;
     const float *out_norm = nullptr, *entry_norm = nullptr;
     Matrix state_update;

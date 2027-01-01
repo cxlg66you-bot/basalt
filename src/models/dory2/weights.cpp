@@ -40,7 +40,11 @@ StateSize state_size(const Geometry& g, int loops) {
     for (const Instance& in : instances(g, loops)) {
         const Kind kind = g.kinds[(size_t) in.layer];
         if (kind == Kind::Gdp) ++s.gdp;
-        else if (kind == Kind::Attention) ++s.attn;
+        else if (kind == Kind::Attention && !g.last_loop_kv) ++s.attn;
+    }
+    if (g.last_loop_kv) {
+        for (int l = 0; l < g.n_layers(); ++l)
+            if (g.kinds[(size_t) l] == Kind::Attention) ++s.attn;
     }
     const GdpShape sh = gdp_shape(g);
     s.gdp_floats = (uint64_t) sh.state_floats() + (uint64_t) sh.channels() * 3;

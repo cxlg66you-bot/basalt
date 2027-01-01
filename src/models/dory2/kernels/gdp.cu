@@ -26,6 +26,137 @@ constexpr int kCloseThreads = 256;
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+__device__ __forceinline__ float warp_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ void store_bf16x4_gdp(uint16_t* act, size_t idx4, float4 v) {
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(v.x, v.y));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(v.z, v.w));
+    reinterpret_cast<uint2*>(act)[idx4] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                                                     *reinterpret_cast<const uint32_t*>(&b1));
+}
+__host__ __device__ __forceinline__ bool aligned16_gdp(const void* p) { return !p || (((uintptr_t) p) & 15u) == 0; }
+
+// Fused conv + SiLU + L2-norm (+ q scaling) for k == 64 and m*vd % 128 == 0: 1 warp per block.
+// First v_blocks warps handle 128 v channels each (4 per thread, float4 I/O); next (m+1)*hk warps handle one
+// 64-wide k/q slot each (2 channels per thread, warp-shuffle L2 norm). All weights and history load before pdl_wait().
+__device__ __forceinline__ void front_fused_k64_body(const float* __restrict__ mixed, const float* __restrict__ conv,
+                                                     float* __restrict__ history, float* __restrict__ fronts,
+                                                     int rows, int channels, int m, int hk, int vd, int v_blocks,
+                                                     bool store) {
+    const int tid = threadIdx.x;
+    const int blk = blockIdx.x;
+    const size_t C = (size_t) channels;
+    const int mvd = m * vd;
+    if (blk < v_blocks) {
+        const int cbase = blk * 128 + tid * 4;
+        float w0[4], w1[4], w2[4], w3[4], p0[4], p1[4], p2[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const size_t c = (size_t) (cbase + u);
+            const float4 cw = reinterpret_cast<const float4*>(conv)[c];
+            w0[u] = cw.x, w1[u] = cw.y, w2[u] = cw.z, w3[u] = cw.w;
+            p0[u] = history[3 * c];
+            p1[u] = history[3 * c + 1];
+            p2[u] = history[3 * c + 2];
+        }
+        pdl_launch_dependents();
+        pdl_wait();
+        const bool vec_io = ((C & 3u) == 0) && aligned16_gdp(mixed) && aligned16_gdp(fronts);
+        for (int t = 0; t < rows; ++t) {
+            float4 cur;
+            if (vec_io) {
+                cur = reinterpret_cast<const float4*>(mixed + (size_t) t * C + (size_t) cbase)[0];
+            } else {
+                const float* mp = mixed + (size_t) t * C + (size_t) cbase;
+                cur = make_float4(mp[0], mp[1], mp[2], mp[3]);
+            }
+            const float cv[4] = {cur.x, cur.y, cur.z, cur.w};
+            float ov[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float acc = fmaf(w0[u], p0[u], 0.0f);
+                acc = fmaf(w1[u], p1[u], acc);
+                acc = fmaf(w2[u], p2[u], acc);
+                acc = fmaf(w3[u], cv[u], acc);
+                ov[u] = silu(acc);
+                p0[u] = p1[u];
+                p1[u] = p2[u];
+                p2[u] = cv[u];
+            }
+            if (vec_io) {
+                reinterpret_cast<float4*>(fronts + (size_t) t * C + (size_t) cbase)[0] =
+                    make_float4(ov[0], ov[1], ov[2], ov[3]);
+            } else {
+                float* fp = fronts + (size_t) t * C + (size_t) cbase;
+                fp[0] = ov[0], fp[1] = ov[1], fp[2] = ov[2], fp[3] = ov[3];
+            }
+        }
+        if (store) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const size_t c = (size_t) (cbase + u);
+                history[3 * c] = p0[u];
+                history[3 * c + 1] = p1[u];
+                history[3 * c + 2] = p2[u];
+            }
+        }
+        return;
+    }
+    const int slot = blk - v_blocks;
+    const size_t c0 = (size_t) mvd + (size_t) slot * 64 + (size_t) tid;
+    const size_t c1 = c0 + 32;
+    const float4 cw0 = reinterpret_cast<const float4*>(conv)[c0];
+    const float4 cw1 = reinterpret_cast<const float4*>(conv)[c1];
+    float p00 = history[3 * c0], p01 = history[3 * c0 + 1], p02 = history[3 * c0 + 2];
+    float p10 = history[3 * c1], p11 = history[3 * c1 + 1], p12 = history[3 * c1 + 2];
+    const float qscale = slot >= m * hk ? 0.125f : 1.0f;   // 1 / sqrt(64)
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int t = 0; t < rows; ++t) {
+        const float cur0 = mixed[(size_t) t * C + c0];
+        const float cur1 = mixed[(size_t) t * C + c1];
+        float a0 = fmaf(cw0.x, p00, 0.0f);
+        a0 = fmaf(cw0.y, p01, a0);
+        a0 = fmaf(cw0.z, p02, a0);
+        a0 = fmaf(cw0.w, cur0, a0);
+        a0 = silu(a0);
+        float a1 = fmaf(cw1.x, p10, 0.0f);
+        a1 = fmaf(cw1.y, p11, a1);
+        a1 = fmaf(cw1.z, p12, a1);
+        a1 = fmaf(cw1.w, cur1, a1);
+        a1 = silu(a1);
+        const float sq = warp_sum_f(fmaf(a0, a0, a1 * a1));
+        const float inv = rsqrtf(sq + 1e-6f) * qscale;
+        fronts[(size_t) t * C + c0] = a0 * inv;
+        fronts[(size_t) t * C + c1] = a1 * inv;
+        p00 = p01; p01 = p02; p02 = cur0;
+        p10 = p11; p11 = p12; p12 = cur1;
+    }
+    if (store) {
+        history[3 * c0] = p00; history[3 * c0 + 1] = p01; history[3 * c0 + 2] = p02;
+        history[3 * c1] = p10; history[3 * c1 + 1] = p11; history[3 * c1 + 2] = p12;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+front_fused_k64_kernel(const float* __restrict__ mixed, const float* __restrict__ conv,
+                       float* __restrict__ history, float* __restrict__ fronts, int rows, int channels, int m, int hk,
+                       int vd, int v_blocks, bool store) {
+    front_fused_k64_body(mixed, conv, history, fronts, rows, channels, m, hk, vd, v_blocks, store);
+}
+
+__global__ void __launch_bounds__(32)
+front_fused_k64_lanes_kernel(GdpLanes lanes, int64_t history_off, const float* __restrict__ mixed,
+                             const float* __restrict__ conv, float* __restrict__ fronts, int channels, int m, int hk,
+                             int vd, int v_blocks) {
+    const int l = blockIdx.y;
+    const size_t off = (size_t) lanes.first[l] * (size_t) channels;
+    front_fused_k64_body(mixed + off, conv, lanes.state[l] + history_off, fronts + off, lanes.rows[l], channels, m, hk,
+                         vd, v_blocks, (lanes.store >> l) & 1);
+}
 
 // One channel c over `rows` rows: mixed and fronts at the first row, history [channels][3] of the lane.
 __device__ __forceinline__ void front_conv_body(size_t c, const float* __restrict__ mixed,
@@ -192,14 +323,18 @@ __device__ __forceinline__ void scan_body(S* __restrict__ srow, float* __restric
     float row[K];
     load_row<K>(row, srow);
     const float al = expf(a_log[head]), dtv = dt[head];
+    pdl_launch_dependents();
+    pdl_wait();
     for (size_t t = 0; t < (size_t) rows; ++t) {
         const float* f = fronts + t * C;
-        __syncthreads();
+        if (G == 32) __syncwarp();
+        else __syncthreads();
         for (int idx = threadIdx.x; idx < nslot * K; idx += G) {
             const int s = idx / K, j = idx % K;
             sk[idx] = f[(size_t) m * vd + (size_t) s * kd + (size_t) kh * K + j];
         }
-        __syncthreads();
+        if (G == 32) __syncwarp();
+        else __syncthreads();
         const float sp = softplus(a[t * hv + head] + dtv);
         const float g = expf(-al * sp);
 #pragma unroll
@@ -373,14 +508,43 @@ __global__ void __launch_bounds__(32) flush_kernel(GdpLanes lanes, LogAt at, int
     store_row<K>(srow, row);
 }
 
-// One block per (row, key group); blockDim.x == kCloseThreads. Sums are fixed per thread, then summed in thread order.
+// Specialized vectorized close kernel when n == 384 (Dory2: vd=3072, hk=8): 3 warps (96 threads), 1 float4/thread.
+__global__ void __launch_bounds__(96)
+close_kernel_vec4_384(const float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w,
+                      float* __restrict__ y, int hk, int vd, float eps, uint16_t* __restrict__ act) {
+    const size_t row = (size_t) blockIdx.x / (size_t) hk;
+    const int grp = (int) (blockIdx.x % (size_t) hk);
+    const int tid = threadIdx.x;
+    const float4 w4 = reinterpret_cast<const float4*>(w + (size_t) grp * 384)[tid];
+    pdl_launch_dependents();
+    pdl_wait();
+    const size_t base4 = (row * (size_t) vd + (size_t) grp * 384) / 4 + (size_t) tid;
+    const float4 o4 = reinterpret_cast<const float4*>(o)[base4];
+    const float4 z4 = reinterpret_cast<const float4*>(z)[base4];
+    const float4 xv = make_float4(o4.x * silu(z4.x), o4.y * silu(z4.y), o4.z * silu(z4.z), o4.w * silu(z4.w));
+    float s = fmaf(xv.x, xv.x, 0.0f);
+    s = fmaf(xv.y, xv.y, s);
+    s = fmaf(xv.z, xv.z, s);
+    s = fmaf(xv.w, xv.w, s);
+    s = warp_sum_f(s);
+    __shared__ float ws[3];
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) ws[warp] = s;
+    __syncthreads();
+    const float inv = rsqrtf((ws[0] + ws[1] + ws[2]) * (1.0f / 384.0f) + eps);
+    const float4 v = make_float4(xv.x * inv * w4.x, xv.y * inv * w4.y, xv.z * inv * w4.z, xv.w * inv * w4.w);
+    reinterpret_cast<float4*>(y)[base4] = v;
+    if (act) store_bf16x4_gdp(act, base4, v);
+}
+
+// One block per (row, key group); blockDim.x == kCloseThreads. Warp-shuffle reduction in fixed warp order.
 __global__ void __launch_bounds__(kCloseThreads)
 close_kernel(const float* o, const float* __restrict__ z, const float* __restrict__ w, float* y, int hk, int n, int vd,
              float eps, uint16_t* act) {
     pdl_launch_dependents();
     pdl_wait();
-    __shared__ float part[kCloseThreads];
-    __shared__ float denom;
+    __shared__ float part[kCloseThreads / 32];
+    __shared__ float inv_sh;
     const size_t row = blockIdx.x / hk;
     const int grp = blockIdx.x % hk;
     const size_t base = row * vd + (size_t) grp * n;
@@ -390,17 +554,21 @@ close_kernel(const float* o, const float* __restrict__ z, const float* __restric
         const float xv = o[base + i] * silu(z[base + i]);
         s = fmaf(xv, xv, s);
     }
-    part[tid] = s;
+    s = warp_sum_f(s);
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) part[warp] = s;
     __syncthreads();
-    if (tid == 0) {
+    if (warp == 0) {
         float total = 0.0f;
-        for (int i = 0; i < kCloseThreads; ++i) total = total + part[i];
-        denom = sqrtf(total / (float) n + eps);
+#pragma unroll
+        for (int i = 0; i < kCloseThreads / 32; ++i) total += part[i];
+        if (lane == 0) inv_sh = rsqrtf(total / (float) n + eps);
     }
     __syncthreads();
+    const float inv = inv_sh;
     for (int i = tid; i < n; i += kCloseThreads) {
         const float xv = o[base + i] * silu(z[base + i]);
-        const float v = xv / denom * w[(size_t) grp * n + i];
+        const float v = xv * inv * w[(size_t) grp * n + i];
         y[base + i] = v;
         if (act) act[base + i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
@@ -421,11 +589,19 @@ bool gdp_front(const float* mixed, const float* conv, float* history, float* fro
                cudaStream_t stream, bool store) {
     if (rows <= 0 || !gdp_supported(s) || !mixed || !conv || !history || !fronts) return false;
     const int channels = s.channels();
+    const int vd = s.value_dim();
+    if (s.k == 64 && ((s.m * vd) % 128 == 0) && aligned16_gdp(conv)) {
+        const int v_blocks = (s.m * vd) / 128;
+        const int slots = (s.m + 1) * s.hk;
+        launch_pdl(front_fused_k64_kernel, dim3((unsigned) (v_blocks + slots)), dim3(32), 0, stream,
+                   mixed, conv, history, fronts, rows, channels, s.m, s.hk, vd, v_blocks, store);
+        return true;
+    }
     const size_t blocks = (size_t) rows * (size_t) (s.m + 1) * s.hk;
     if (blocks > 0x7fffffffu) return false;
     front_conv_kernel<<<(channels + 255) / 256, 256, 0, stream>>>(mixed, conv, history, fronts, rows, channels,
                                                                   store);
-    front_norm_kernel<<<(unsigned) blocks, s.k, 0, stream>>>(fronts, channels, s.m, s.hk, s.k, s.value_dim());
+    front_norm_kernel<<<(unsigned) blocks, s.k, 0, stream>>>(fronts, channels, s.m, s.hk, s.k, vd);
     return true;
 }
 
@@ -442,12 +618,20 @@ bool gdp_front_lanes(const float* mixed, const float* conv, int64_t history_off,
                      const GdpShape& s, cudaStream_t stream) {
     if (!lanes_ok(lanes) || !gdp_supported(s) || !mixed || !conv || !fronts || history_off < 0) return false;
     const int channels = s.channels();
+    const int vd = s.value_dim();
+    if (s.k == 64 && ((s.m * vd) % 128 == 0) && aligned16_gdp(conv)) {
+        const int v_blocks = (s.m * vd) / 128;
+        const int slots = (s.m + 1) * s.hk;
+        launch_pdl(front_fused_k64_lanes_kernel, dim3((unsigned) (v_blocks + slots), (unsigned) lanes.n), dim3(32), 0,
+                   stream, lanes, history_off, mixed, conv, fronts, channels, s.m, s.hk, vd, v_blocks);
+        return true;
+    }
     const int span = lanes.span();
     const size_t blocks = (size_t) span * (size_t) (s.m + 1) * s.hk;
     if (blocks > 0x7fffffffu) return false;
     front_conv_lanes_kernel<<<dim3((channels + 255) / 256, lanes.n), 256, 0, stream>>>(
         lanes, history_off, mixed, conv, fronts, channels);
-    front_norm_kernel<<<(unsigned) blocks, s.k, 0, stream>>>(fronts, channels, s.m, s.hk, s.k, s.value_dim());
+    front_norm_kernel<<<(unsigned) blocks, s.k, 0, stream>>>(fronts, channels, s.m, s.hk, s.k, vd);
     return true;
 }
 
@@ -461,8 +645,8 @@ bool gdp_scan(float* state, const float* fronts, const float* b, const float* a,
     const auto go = [&](auto tag) {
         constexpr int K = decltype(tag)::value;
         const auto launch = [&](auto fmt) {
-            scan_kernel<K, decltype(fmt)><<<blocks, G, 0, stream>>>(state, fronts, b, a, a_log, dt, o, rows, channels, s.hv,
-                                                                    s.hk, s.v, s.m, groups, store);
+            launch_pdl(scan_kernel<K, decltype(fmt)>, dim3((unsigned) blocks), dim3((unsigned) G), 0, stream,
+                       state, fronts, b, a, a_log, dt, o, rows, channels, s.hv, s.hk, s.v, s.m, groups, store);
         };
         if (s.bf16) launch(__nv_bfloat16{});
         else launch(float{});
@@ -488,8 +672,8 @@ bool gdp_scan_lanes(const GdpLanes& lanes, const float* fronts, const float* b, 
     const auto go = [&](auto tag) {
         constexpr int K = decltype(tag)::value;
         const auto launch = [&](auto fmt) {
-            scan_lanes_kernel<K, decltype(fmt)><<<grid, G, 0, stream>>>(lanes, fronts, b, a, a_log, dt, o, channels, s.hv,
-                                                                        s.hk, s.v, s.m, groups);
+            launch_pdl(scan_lanes_kernel<K, decltype(fmt)>, grid, dim3((unsigned) G), 0, stream,
+                       lanes, fronts, b, a, a_log, dt, o, channels, s.hv, s.hk, s.v, s.m, groups);
         };
         if (s.bf16) launch(__nv_bfloat16{});
         else launch(float{});
@@ -556,8 +740,13 @@ bool gdp_close(const float* o, const float* z, const float* w, float* y, int row
     const int vd = s.value_dim();
     const size_t blocks = (size_t) rows * s.hk;
     if (blocks > 0x7fffffffu) return false;
-    launch_pdl(close_kernel, dim3((unsigned) blocks), dim3(kCloseThreads), 0, stream, o, z, w, y, s.hk, vd / s.hk, vd,
-               eps, act);
+    const int n = vd / s.hk;
+    if (n == 384 && (vd & 3) == 0 && aligned16_gdp(o) && aligned16_gdp(z) && aligned16_gdp(w) && aligned16_gdp(y) &&
+        aligned16_gdp(act)) {
+        launch_pdl(close_kernel_vec4_384, dim3((unsigned) blocks), dim3(96), 0, stream, o, z, w, y, s.hk, vd, eps, act);
+        return true;
+    }
+    launch_pdl(close_kernel, dim3((unsigned) blocks), dim3(kCloseThreads), 0, stream, o, z, w, y, s.hk, n, vd, eps, act);
     return true;
 }
 

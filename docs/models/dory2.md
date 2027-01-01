@@ -24,6 +24,36 @@ python3 tools/convert/convert.py --checkpoint DIR --out Dory-2.0-4B-NVFP4.basalt
 The NVFP4 release stores each matrix as NVFP4, MXFP8 or BF16. The converter keeps the release's values and does not round them again.
 The NVFP4 pack is 3.28 GiB.
 
+A BF16 GGUF can also be converted directly, without a safetensors checkpoint:
+
+```sh
+python3 tools/convert/convert_dory2_gguf.py --gguf NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf --out Dory-2.0-4B-BF16.basalt
+```
+
+It maps the GGUF's `blk.*` tensors to the `dory2` pack layout, keeps every matrix BF16 and widens the vectors exactly, and recovers
+`A_log` from llama.cpp's `ssm_a = -exp(A_log)` with a BF16 round so the value matches the release. The result is tensor-for-tensor
+identical to the pack from the official BF16 checkpoint.
+
+### Smaller packs and host-mapped embedding
+
+`tools/convert/splice_dory2.py` builds a smaller pack from the NVFP4 pack and the BF16 pack without touching the official NVFP4
+tensors: it keeps every matrix already in the NVFP4 pack byte for byte and changes only what you select.
+
+```sh
+python3 tools/convert/splice_dory2.py --base NVFP4.basalt --bf16 BF16.basalt --out MINI.basalt --embed-quant q6_k --extra-quant mlp
+python3 tools/convert/splice_dory2.py --base NVFP4.basalt --bf16 BF16.basalt --out NANO.basalt --embed-quant q6_k --extra-quant large
+```
+
+- `--embed-quant q6_k` (or `q5_k`) packs `token_embd.weight` as ggml Q6_K (210 B per 256 values) or Q5_K (176 B) instead of BF16.
+  The engine's `iq_embed_rows` decodes it per token. Only the token embedding may use a K-quant in a `dory2` pack.
+- `--extra-quant mlp` re-quantizes the MXFP8 `ffn_up`/`ffn_down` matrices from the BF16 weights to NVFP4 and adds their matrix scales.
+- `--extra-quant large` re-quantizes MXFP8 matrices of at least 8 MiB (the large MLP and GDP/attention projections), except the LM head
+  and `state_update`, from BF16 to NVFP4.
+
+On an NVIDIA BF16/NVFP4 release, Q6_K embedding + `mlp` gives a 2.710 GiB pack (from 3.285 GiB) and `large` gives 2.580 GiB. The engine
+also maps `token_embd` into pinned, GPU-mapped host memory (`core::alloc_mapped_or_vram`, with VRAM fallback), which frees its space in
+VRAM on every pack: one row per token is fetched over PCIe. This does not change a BF16 pack's logits.
+
 ## Architecture
 
 The `dory2` architecture (code in `src/models/dory2`) is dense and 3,072 wide. It has 14 input layers, 24 recurrent layers and 14

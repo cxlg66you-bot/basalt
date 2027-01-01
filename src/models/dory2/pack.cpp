@@ -63,6 +63,8 @@ bool geometry_from(const Json& gj, Geometry& g, std::string& err) {
     if (const Json* im = gj.get("loop_input_mixing"); im && im->type == Json::Type::Bool) g.input_mixing = im->b;
     if (const Json* pq = gj.get("per_tensor_quantization"))
         g.per_tensor_quantization = pq->type != Json::Type::Null && !(pq->type == Json::Type::Bool && !pq->b);
+    if (const Json* km = gj.get("recurrent_kv_cache_mode"); km && km->is_string() && km->s == "last_loop")
+        g.last_loop_kv = true;
     const Json* lt = gj.get("layer_types");
     if (!lt || !lt->is_array() || lt->count != lt->items.size()) {
         err = "meta.geometry layer_types is not a short enough array";
@@ -96,8 +98,13 @@ bool quant_ok(const TensorSpec& w, const Geometry& g) {
 }
 
 /// The type a tensor may have: F32 for vectors; BF16, or NVFP4 and MXFP8 where quant is allowed, for matrices.
+/// The token embedding may also be Q5_K or Q6_K: one row is decoded per token, so a K-quant there saves pack and VRAM
+/// without the 4-bit error of the dense products.
 bool type_ok(const TensorSpec& w, uint64_t type, bool quant) {
     if (!w.matrix) return type == (uint64_t) kTypeF32;
+    if (w.name == "token_embd.weight" &&
+        (type == (uint64_t) kTypeQ5K || type == (uint64_t) kTypeQ6K || type == (uint64_t) kTypeIq4Nl))
+        return true;
     return type == (uint64_t) kTypeBf16 || (quant && (type == (uint64_t) kTypeNvfp4 || type == (uint64_t) kTypeMxfp8));
 }
 
@@ -247,8 +254,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             n *= w.shape[i];
         }
         const bool quantized = type_id == (uint64_t) kTypeNvfp4 || type_id == (uint64_t) kTypeMxfp8;
-        const uint64_t want_bytes = quantized ? packed_bytes((int) type_id, (int64_t) w.shape[0], (int64_t) w.shape[1])
-                                              : n * (w.matrix ? 2 : 4);
+        const bool kquant = type_id == (uint64_t) kTypeQ5K || type_id == (uint64_t) kTypeQ6K ||
+                            type_id == (uint64_t) kTypeIq4Nl;
+        uint64_t want_bytes = 0;
+        if (kquant) {
+            if (w.name != "token_embd.weight" || w.shape.size() != 2 || w.shape[0] == 0 || w.shape[0] % 256 != 0) {
+                err = path + ": tensor " + w.name + " uses a quantized embedding type only token_embd may use";
+                return false;
+            }
+            const uint64_t rows = n / w.shape[0];
+            if (type_id == (uint64_t) kTypeIq4Nl) want_bytes = rows * (w.shape[0] / 32) * 18;
+            else want_bytes = rows * (w.shape[0] / 256) * (type_id == (uint64_t) kTypeQ6K ? 210 : 176);
+        } else {
+            want_bytes = quantized ? packed_bytes((int) type_id, (int64_t) w.shape[0], (int64_t) w.shape[1])
+                                   : n * (w.matrix ? 2 : 4);
+        }
         if (!uint_of(t->get("bytes"), bytes) || want_bytes == 0 || bytes != want_bytes) {
             err = path + ": tensor " + w.name + " has the wrong byte count";
             return false;

@@ -28,7 +28,6 @@ namespace {
 
 constexpr uint64_t kAlign = 256;
 constexpr int kFoldPromptRows = 64;   ///< gqa_fold_attn: from this many rows the prompt kernel
-constexpr int kGgmlBf16Type = 30;   ///< the ggml type of BF16 rows (iq_embed_rows)
 
 uint64_t up(uint64_t x) { return (x + kAlign - 1) / kAlign * kAlign; }
 
@@ -97,7 +96,7 @@ Carve carve(const Geometry& g, int rows, int64_t context, int keep_rows) {
         at = up(at + bytes);
         return o;
     };
-    c.tok = take(R * 4);
+    c.tok = take(std::max<uint64_t>(R, 2) * 4);
     c.ones = take(D * 4);
     c.h = take(R * D * 4);
     c.state = take(R * D * 4);
@@ -135,6 +134,7 @@ int count_kind(const Geometry& g, int a, int b, Kind kind) {
 /// instances(): input layers, the recurrent layers of each loop, the output layers.
 int state_index(const Geometry& g, int loops, int l, int k) {
     const Kind kind = g.kinds[(size_t) l];
+    if (kind == Kind::Attention && g.last_loop_kv) return count_kind(g, 0, l, kind);
     const int rec = g.n_in, out = g.n_in + g.n_rec;
     if (l < rec) return count_kind(g, 0, l, kind);
     if (l < out)
@@ -176,6 +176,7 @@ struct Pass {
     int64_t in_ld = 0, in_k = 0;
     void* act = nullptr;         ///< the window GEMM's packed rows of the current input
     bk::wgemm::Workspace ws;
+    int single_chunks = 0;               ///< rows == 1 attention live_chunks bucket (0: use gqa_fold_attn)
     /// Runs the attention of one instance in place of the pass (the decode's graph split); null: in place.
     std::function<bool(const Slot&)> split;
 
@@ -275,19 +276,29 @@ struct Pass {
         return true;
     }
 
-    /// One sublayer on x in place. row: the loop's conditioning (null for unconditioned), j the conditioned index.
-    bool sublayer(const LayerWeights& L, Kind kind, float* x, int j, const float* row, const Slot& s) {
+    /// One sublayer on x in place, fusing the previous sublayer's residual add when prev_y != nullptr.
+    /// row: the loop's conditioning (null for unconditioned), j the conditioned index.
+    bool sublayer(const LayerWeights& L, Kind kind, float* x, int j, const float* row, const Slot& s,
+                  const float* prev_y = nullptr, const float* prev_gate = nullptr) {
         const int D = g.n_embd, rank = g.adapter_rank;
         if (!L.norm) {
             err = "sublayer: norm weight missing";
             return false;
         }
+        if (prev_y) {
+            gated_add_rms_norm_cond(x, prev_y, prev_gate, L.norm,
+                                    row ? row + ls.scale_off(j) : nullptr,
+                                    row ? row + ls.shift_off(j) : nullptr,
+                                    g.eps, rows, D, y, (uint16_t*) act, st);
+            if (!check("gated_add_rms_norm_cond")) return false;
+        } else {
+            rms_norm_cond_pack(x, L.norm,
+                               row ? row + ls.scale_off(j) : nullptr,
+                               row ? row + ls.shift_off(j) : nullptr,
+                               g.eps, rows, D, y, (uint16_t*) act, st);
+            if (!check("rms_norm_cond_pack")) return false;
+        }
         if (row) {
-            bk::rms_norm_rows(x, L.norm, rows, D, g.eps, y, (void*) st);
-            if (!check("rms_norm")) return false;
-            // the conditioning kernels write the packed rows of their output into act
-            cond_affine(y, row + ls.scale_off(j), row + ls.shift_off(j), rows, D, st, (uint16_t*) act);
-            if (!check("cond_affine")) return false;
             bind(y, D, D);
             if (!gemv(L.adapter_down, d, rank, rank, "adapter down")) return false;
             mul_rows(d, row + ls.agate_off(j), rows, rank, st, (uint16_t*) act);
@@ -296,18 +307,36 @@ struct Pass {
             if (!gemv(L.adapter_up, u, D, D, "adapter up")) return false;
             add_rows(y, u, y, rows, D, st, (uint16_t*) act);
             if (!check("adapter add")) return false;
-        } else {
-            bk::wgemm::norm_pack(x, L.norm, g.eps, D, rows, act, y, (void*) st);
-            if (!check("norm_pack")) return false;
         }
-        if (!mixer(L, kind, s)) return false;
-        gated_add(x, y, row ? row + ls.gate_off(j) : nullptr, rows, D, st);
-        return check("gated_add");
+        return mixer(L, kind, s);
     }
 
     /// The attention of one instance: the new rows' k and v into the cache at pos, then the window over it into ao.
     bool attention(const Slot& s) {
         const int64_t kvd = (int64_t) g.n_kv_head * g.head_dim;
+        if (single_chunks > 0 && rows == 1 && g.head_dim == 128 && lane_pos) {
+            KvLanes kl;
+            kl.n = 1;
+            kl.first[0] = 0;
+            kl.rows[0] = 1;
+            kl.k[0] = s.k;
+            kl.v[0] = s.v;
+            kv_put_lanes(kf, vf, (int) kvd, kl, lane_pos, st);
+            if (!check("attn k v fp16")) return false;
+            bk::GqaWindowSeg seg;
+            seg.k_cache = s.k;
+            seg.v_cache = s.v;
+            seg.pos0 = pos;
+            seg.T = 1;
+            seg.hi = pos + 1;
+            seg.window = ctx;
+            seg.cap = ctx;
+            seg.causal = true;
+            seg.pos_dev = lane_pos;
+            bk::gqa_window_attn_segs(q, g.n_head, g.n_kv_head, g.head_dim, &seg, 1, scr, ctx, ao, (void*) st, false,
+                                     nullptr, true, single_chunks);
+            return check("attention");
+        }
         bk::f32_to_f16_bulk(kf, s.k + pos * kvd, (int64_t) rows * kvd, (void*) st);
         if (!check("attn k fp16")) return false;
         bk::f32_to_f16_bulk(vf, s.v + pos * kvd, (int64_t) rows * kvd, (void*) st);
@@ -426,7 +455,8 @@ struct Pass {
         // MLP: down(relu(up(y))^2)
         bind(y, D, D);
         if (!gemv(L.up, hidden, ff, ff, "mlp up")) return false;
-        relu_squared(hidden, rows, (int) ff, st, (uint16_t*) act);
+        const bool down_fp32 = L.down.type == kTypeBf16 && (ff % bk::wgemm::k_chunk(bk::wgemm::Format::Bf16) != 0);
+        relu_squared(hidden, rows, (int) ff, st, (uint16_t*) act, down_fp32);
         if (!check("relu_squared")) return false;
         bind(hidden, ff, ff);
         return gemv(L.down, y, D, D, "mlp down");
@@ -435,10 +465,9 @@ struct Pass {
 
 }  // namespace
 
-/// The captured one-row decode of one key. graphs[i] runs up to attention instance att[i]; the last one runs to the
-/// head, so graphs.size() == att.size() + 1. stage: 0 nothing yet, 1 the first pass ran direct, 2 graphs recorded.
+/// The captured one-row decode of one key: a single graph when head_dim == 128 (pos_dev attention), or split graphs otherwise.
 struct DecodeGraphs {
-    int loops = 0, run = 0, cond = 0;
+    int loops = 0, run = 0, cond = 0, chunks = 0;
     float* logits = nullptr;
     float* gdp = nullptr;
     uint16_t *k = nullptr, *v = nullptr;
@@ -816,12 +845,24 @@ bool Forward::forward(Cache& c, const int32_t* tokens, int rows, int64_t pos, fl
     float* x = (float*) (base + cv.x);
     int32_t* tok = (int32_t*) (base + cv.tok);
 
+    const bool use_pos_dev = !lanes && rows == 1 && g_.head_dim == 128;
+    int single_chunks = 0;
+    if (use_pos_dev) {
+        single_chunks = 8;
+        while ((int64_t) single_chunks * 32 < pos + 1) single_chunks *= 2;
+    }
     p.lanes = lanes;
     p.n_lanes = n_lanes;
     p.live_chunks = live_chunks_;
-    p.lane_pos = tok + kBatchRows;   // batch_stage's
+    p.single_chunks = single_chunks;
+    p.lane_pos = use_pos_dev ? tok + 1 : tok + kBatchRows;   // single-row pos or batch_stage's
     p.lane_pending = lanes && deferred(lanes, n_lanes) ? tok + 2 * kBatchRows : nullptr;
-    if (!lanes && !stage(tokens, rows, tok, stream, err)) return false;
+    if (use_pos_dev) {
+        const int32_t pair[2] = {tokens[0], (int32_t) pos};
+        if (!stage(pair, 2, tok, stream, err)) return false;
+    } else if (!lanes && !stage(tokens, rows, tok, stream, err)) {
+        return false;
+    }
     if (!lanes && pos == 0 && ss.gdp > 0) {
         if (cudaMemsetAsync(c.gdp, 0, ss.running_bytes(), stream) != cudaSuccess) {
             err = "run: zeroing the GDP state";
@@ -833,7 +874,7 @@ bool Forward::forward(Cache& c, const int32_t* tokens, int rows, int64_t pos, fl
     const auto body = [&]() -> bool {
         pdl.emplace(true, true);
         // Embed and the input layers.
-        bk::iq_embed_rows(kGgmlBf16Type, w_.embd, (size_t) D * 2, tok, rows, D, h, (void*) stream);
+        bk::iq_embed_rows(w_.embd_type, w_.embd, w_.embd_row_bytes, tok, rows, D, h, (void*) stream);
         if (!p.check("embed")) return false;
         const int64_t gfl = (int64_t) ss.gdp_floats;
         auto slot = [&](int l, int k) {
@@ -853,59 +894,67 @@ bool Forward::forward(Cache& c, const int32_t* tokens, int rows, int64_t pos, fl
             }
             return s;
         };
+        // Input block (unconditioned): fuse residual add of layer l-1 with norm+pack of layer l.
         for (int l = 0; l < g_.n_in; ++l)
-            if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], h, -1, nullptr, slot(l, 0))) return false;
-        // The input block's output is both the input and the state.
-        if (cudaMemcpyAsync(state, h, (size_t) rows * D * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            err = "run: copying the input state";
-            return false;
-        }
-        pdl.emplace(true, true);   // add_rows follows a copy
+            if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], h, -1, nullptr, slot(l, 0),
+                            l > 0 ? p.y : nullptr, nullptr))
+                return false;
+        gated_add(h, p.y, nullptr, rows, D, stream);
+        if (!p.check("input gated_add")) return false;
 
         const int loops = c.loops;
         for (int k = 0; k < lrun; ++k) {
             const float* row = w_.loop_table + (size_t) LoopShape::row(lcond, k) * p.ls.row_floats();
-            add_rows(state, h, loop_in, rows, D, stream);
-            if (!p.check("loop input")) return false;
             if (k == 0) {
-                if (cudaMemcpyAsync(x, loop_in, (size_t) rows * D * sizeof(float), cudaMemcpyDeviceToDevice, stream) !=
-                    cudaSuccess) {
-                    err = "run: copying the loop input";
-                    return false;
-                }
+                // Loop 0: initial state is h, so loop_in = x = h + h (no D2D copies).
+                add_rows_dup(h, h, loop_in, x, rows, D, stream);
+                if (!p.check("loop input dup")) return false;
             } else {
-                bk::rms_norm_rows(loop_in, w_.entry_norm, rows, D, g_.eps, p.y, (void*) stream);
+                add_rows(state, h, loop_in, rows, D, stream);
+                if (!p.check("loop input")) return false;
+                loop_entry_norm(loop_in, h, w_.entry_norm, row + p.ls.entry_scale_off(), row + p.ls.entry_shift_off(),
+                                row + p.ls.input_mix_off(), g_.eps, x, rows, D, stream);
                 if (!p.check("loop entry norm")) return false;
-                loop_entry(p.y, h, row + p.ls.entry_scale_off(), row + p.ls.entry_shift_off(), row + p.ls.input_mix_off(), x,
-                           rows, D, stream);
-                if (!p.check("loop entry")) return false;
             }
-            for (int l = g_.n_in; l < g_.n_in + g_.n_rec; ++l)
-                if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], x, l - g_.n_in, row, slot(l, k))) return false;
+            for (int l = g_.n_in; l < g_.n_in + g_.n_rec; ++l) {
+                const bool first = (l == g_.n_in);
+                const int j = l - g_.n_in;
+                if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], x, j, row, slot(l, k),
+                                first ? nullptr : p.y, first ? nullptr : row + p.ls.gate_off(j - 1)))
+                    return false;
+            }
+            gated_add(x, p.y, row + p.ls.gate_off(g_.n_rec - 1), rows, D, stream);
+            if (!p.check("rec gated_add")) return false;
             if (!p.input(loop_in, D, D, "state update input")) return false;
             if (!p.gemv(w_.state_update, p.lg, D, D, "state update")) return false;
             cond_affine(p.lg, p.ones, w_.state_update_bias, rows, D, stream);
             if (!p.check("state update bias")) return false;
-            loop_exit(state, x, p.lg, w_.alpha, row + p.ls.exit_off(), rows, D, stream);
+            loop_exit(state, x, p.lg, w_.alpha, row + p.ls.exit_off(), rows, D, stream, k == 0 ? h : nullptr);
             if (!p.check("loop exit")) return false;
         }
 
-        // The output block, on the state, with the last loop's conditioning.
+        // The output block runs directly on `state` (no D2D copy), with the last loop's conditioning.
         const float* row_out = w_.loop_table + (size_t) LoopShape::row(lcond, lcond - 1) * p.ls.row_floats();
-        if (cudaMemcpyAsync(x, state, (size_t) rows * D * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            err = "run: copying the state to the output block";
-            return false;
-        }
-        for (int l = g_.n_in + g_.n_rec; l < g_.n_layers(); ++l)
-            if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], x, l - g_.n_in, row_out, slot(l, loops - 1)))
+        const int out0 = g_.n_in + g_.n_rec;
+        for (int l = out0; l < g_.n_layers(); ++l) {
+            const bool first = (l == out0);
+            const int j = l - g_.n_in;
+            if (!p.sublayer(w_.layers[(size_t) l], g_.kinds[(size_t) l], state, j, row_out, slot(l, loops - 1),
+                            first ? nullptr : p.y, first ? nullptr : row_out + p.ls.gate_off(j - 1)))
                 return false;
+        }
 
-        // The head: the last row's logits, or every row's.
-        bk::rms_norm_rows(x, w_.out_norm, rows, D, g_.eps, p.y, (void*) stream);
+        // Fuse final output residual add + out_norm (+ bf16 act pack when all rows or single row go to head).
+        const bool direct_pack = logits && (all_logits || rows == 1);
+        gated_add_rms_norm_cond(state, p.y, row_out + p.ls.gate_off(g_.n_layers() - 1 - g_.n_in), w_.out_norm, nullptr,
+                                nullptr, g_.eps, rows, D, p.y, direct_pack ? (uint16_t*) p.act : nullptr, stream);
         if (!p.check("out norm")) return false;
         if (logits) {
             if (all_logits) {
-                if (!p.input(p.y, D, D, "head input")) return false;
+                p.bind(p.y, D, D);
+                if (!p.gemv(w_.head, logits, g_.n_vocab, g_.n_vocab, "head")) return false;
+            } else if (rows == 1) {
+                p.bind(p.y, D, D);
                 if (!p.gemv(w_.head, logits, g_.n_vocab, g_.n_vocab, "head")) return false;
             } else {
                 p.rows = 1;
@@ -933,11 +982,36 @@ bool Forward::forward(Cache& c, const int32_t* tokens, int rows, int64_t pos, fl
         decode_.push_back(dp);
     }
     DecodeGraphs& d = *dp;
-    if (d.stage == 0 || d.loops != c.loops || d.run != lrun || d.cond != lcond || d.logits != logits || d.gdp != c.gdp ||
-        d.k != c.k || d.v != c.v || d.stream != stream) {
+    if (d.stage == 0 || d.loops != c.loops || d.run != lrun || d.cond != lcond || d.chunks != single_chunks ||
+        d.logits != logits || d.gdp != c.gdp || d.k != c.k || d.v != c.v || d.stream != stream) {
         d = DecodeGraphs();   // a new key drops the graphs
-        d.loops = c.loops, d.run = lrun, d.cond = lcond, d.logits = logits, d.gdp = c.gdp, d.k = c.k, d.v = c.v,
-        d.stream = stream;
+        d.loops = c.loops, d.run = lrun, d.cond = lcond, d.chunks = single_chunks, d.logits = logits, d.gdp = c.gdp,
+        d.k = c.k, d.v = c.v, d.stream = stream;
+    }
+    if (use_pos_dev) {
+        // Single CUDA graph covering the entire forward pass including attention via pos_dev!
+        if (d.stage == 2) return d.graphs[0].launch(stream, err) && p.check("decode graph");
+        if (d.stage == 0) {
+            if (!body()) return false;
+            d.stage = 1;
+            return true;
+        }
+        basalt::core::CapturedGraph cur;
+        if (!cur.begin(stream, err)) return false;
+        const bool ok = body();
+        if (!ok) {
+            std::string ignore;
+            cur.end(stream, ignore);
+            d.stage = 0;
+            return false;
+        }
+        if (!cur.end(stream, err) || !cur.launch(stream, err)) {
+            d.stage = 0;
+            return false;
+        }
+        d.graphs.push_back(std::move(cur));
+        d.stage = 2;
+        return true;
     }
     if (d.stage == 2) {   // replay: the graphs, with each attention run direct between them
         for (size_t i = 0; i <= d.att.size(); ++i) {

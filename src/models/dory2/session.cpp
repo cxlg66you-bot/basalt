@@ -362,7 +362,8 @@ model::Result Dory2Session::draft_end(int32_t* ids, float* conf, int max_n, int&
 }
 
 bool Dory2Session::disk_identity_extra(std::string& out) const {
-    out = "dory2 loops " + std::to_string(cache_.loops) + (m_.geo().gdp_bf16 ? " gdp-state bf16" : "");
+    out = "dory2 loops " + std::to_string(cache_.loops) + (m_.geo().gdp_bf16 ? " gdp-state bf16" : "") +
+          (m_.geo().last_loop_kv ? " last-loop-kv" : "");
     return true;
 }
 

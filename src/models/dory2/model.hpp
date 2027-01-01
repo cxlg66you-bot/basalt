@@ -7,6 +7,7 @@
 #include "models/dory2/weights.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 
@@ -94,6 +95,7 @@ private:
     int loop_draft_ = 0;
     std::unique_ptr<Forward> forward_;
     std::vector<void*> device_blocks_;                             ///< every device allocation, freed by the destructor
+    core::MappedTable embd_;                                       ///< token_embd in mapped host RAM (or VRAM fallback)
     std::map<std::string, std::vector<uint8_t>> host_;             ///< conditioning weights, by tensor name, until attach
     int64_t context_ = 0;
     int device_ = 0;

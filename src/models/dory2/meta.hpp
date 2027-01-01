@@ -32,6 +32,7 @@ struct Geometry {
     int default_loops = 0;                         ///< n_recurrent_loops
     float eps = 1e-5f;                             ///< rms_norm_eps
     bool gdp_bf16 = false;                         ///< --gdp-state bf16 (not the pack's)
+    bool last_loop_kv = false;                     ///< recurrent attention layers share one KV slot across loops
     int64_t context = 0;                           ///< max_position_embeddings
     std::string hidden_act;
     bool tie_word_embeddings = false;

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -217,6 +218,7 @@ Dory2Model::~Dory2Model() {
     forward_.reset();
     if (stream_) cudaStreamDestroy(stream_);
     if (batch_picks_h_) cudaFreeHost(batch_picks_h_);
+    if (embd_.host) cudaFreeHost(embd_.host);
     for (void* p : device_blocks_) free_block(p);
     device_blocks_.clear();
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
@@ -235,6 +237,10 @@ model::Result Dory2Model::plan(const model::LoadRequest& req, core::LoadPlan& re
     std::string err;
     if (!open_pack(req.paths[0], pack_, err)) return {model::Status::Error, "dory2: " + err};
     pack_.geo.gdp_bf16 = gdp_bf16_flag();   // the sizes and the kernels follow it
+    if (const char* ll = std::getenv("BASALT_DORY2_LAST_LOOP"); ll && ll[0] != '\0') {
+        if (std::string_view(ll) == "1" || std::string_view(ll) == "true") pack_.geo.last_loop_kv = true;
+        else if (std::string_view(ll) == "0" || std::string_view(ll) == "false") pack_.geo.last_loop_kv = false;
+    }
     const Geometry& g = pack_.geo;
 
     desc_ = model::ModelDesc{};
@@ -272,7 +278,43 @@ model::Result Dory2Model::plan(const model::LoadRequest& req, core::LoadPlan& re
     const int fid = reads.file_fd(read_fd_);
     std::map<std::string, void*> dev;
     uint64_t weight_bytes = 0;
+
+    // The token embedding: every token reads one row, so keep it in mapped host RAM (falling back to VRAM when pinning
+    // is refused). A Q6_K/Q5_K embedding is smaller in the pack and faster to fetch over PCIe than BF16, with no dense
+    // 4-bit rounding.
+    const TensorRef* embd_t = pack_.find("token_embd.weight");
+    if (!embd_t) return {model::Status::Error, "dory2: token_embd.weight is not in the pack"};
+    if (embd_t->shape.size() != 2 || embd_t->shape[0] != (uint64_t) g.n_embd || embd_t->shape[1] != (uint64_t) g.n_vocab)
+        return {model::Status::Error, "dory2: token_embd.weight has the wrong shape"};
+    if (embd_t->type != kTypeBf16 && embd_t->type != kTypeQ5K && embd_t->type != kTypeQ6K && embd_t->type != kTypeIq4Nl)
+        return {model::Status::Error, "dory2: token_embd.weight is not BF16, Q5_K, Q6_K or IQ4_NL"};
+    if (embd_t->type != kTypeBf16 && embd_t->shape[0] % 256 != 0)
+        return {model::Status::Error, "dory2: quantized token_embd.weight needs a row multiple of 256"};
+    const size_t embd_row_bytes = embd_t->type == kTypeBf16   ? (size_t) g.n_embd * 2
+                                : embd_t->type == kTypeIq4Nl ? (size_t) (g.n_embd / 32) * 18
+                                                             : (size_t) (g.n_embd / 256) * (embd_t->type == kTypeQ6K ? 210 : 176);
+    core::LoadItem embd_it;
+    embd_it.file = fid;
+    embd_it.off = embd_t->offset;
+    embd_it.bytes = embd_t->bytes;
+    embd_it.conv = core::Conv::Copy;
+    std::string embd_err;
+    if (!core::alloc_mapped_or_vram(embd_t->bytes, embd_it, "basalt dory2", "the token embedding",
+                                    [&](uint64_t b) -> void* {
+                                        void* p = nullptr;
+                                        if (!alloc_device(device_blocks_, b, false, p, err)) return nullptr;
+                                        return p;
+                                    },
+                                    embd_, embd_err))
+        return {model::Status::Error, "dory2: " + embd_err};
+    reads.add(embd_it);
+    weights_.embd = embd_.dev;
+    weights_.embd_type = embd_t->type;
+    weights_.embd_row_bytes = embd_row_bytes;
+    if (embd_.in_vram()) weight_bytes += embd_t->bytes;
+
     for (const auto& [name, t] : pack_.tensors) {
+        if (name == "token_embd.weight") continue;
         core::LoadItem it;
         it.file = fid;
         it.off = t.offset;
@@ -303,7 +345,6 @@ model::Result Dory2Model::plan(const model::LoadRequest& req, core::LoadPlan& re
         }
         return it->second;
     };
-    auto u16 = [&](const std::string& n) { return static_cast<const uint16_t*>(ptr(n)); };
     auto f32 = [&](const std::string& n) { return static_cast<const float*>(ptr(n)); };
 
     auto mat = [&](const std::string& n) {
@@ -312,7 +353,6 @@ model::Result Dory2Model::plan(const model::LoadRequest& req, core::LoadPlan& re
         if (const TensorRef* t = pack_.find(n)) m.type = held_type(*t);
         return m;
     };
-    weights_.embd = u16("token_embd.weight");
     weights_.head = mat("output.weight");
     weights_.out_norm = f32("output_norm.weight");
     weights_.entry_norm = f32("loop_entry_norm.weight");
@@ -434,9 +474,10 @@ model::Result Dory2Model::plan(const model::LoadRequest& req, core::LoadPlan& re
 
     const uint64_t cache_bytes = (uint64_t) n_sessions * (st.running_bytes() + 2 * kv_half) + (drafting ? st.running_bytes() : 0);
     const uint64_t all_weights = weight_bytes + table_bytes + alpha_bytes;
-    basalt::log::info("basalt dory2", "%d loops, context %llu, %.1f KiB a token, %.0f MiB of weights, %.0f MiB of caches",
-                      loops, (unsigned long long) most, (double) st.position_bytes() / 1024.0,
-                      (double) all_weights / (double) mib(1), (double) cache_bytes / (double) mib(1));
+    basalt::log::info("basalt dory2", "%d loops, %s KV, context %llu, %.1f KiB a token, %.0f MiB of weights, %.0f MiB of caches",
+                      loops, g.last_loop_kv ? "last-loop" : "per-loop", (unsigned long long) most,
+                      (double) st.position_bytes() / 1024.0, (double) all_weights / (double) mib(1),
+                      (double) cache_bytes / (double) mib(1));
     if (drafting)
         basalt::log::info("basalt dory2", "loop-draft %d: drafts at 1 loop on the model's own cache, %.1f MiB more", loop_draft_,
                           (double) st.running_bytes() / (double) mib(1));
