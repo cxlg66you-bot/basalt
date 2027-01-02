@@ -154,6 +154,9 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
+    } else if constexpr (TYPE == 1) {                              // F16: 32 raw IEEE-754 half values
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 64;
+        for (int j = 0; j < 32; ++j) put(out, j, h2f(b + 2 * j));
     } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
@@ -165,6 +168,12 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         for (int j = 0; j < 16; ++j) {
             put(out, j, dl * (float) kv_iq4nl[qs[j] & 0xf]);
             put(out, j + 16, dl * (float) kv_iq4nl[qs[j] >> 4]);
+        }
+    } else if constexpr (TYPE == 30) {                             // BF16: 32 raw 16-bit bfloats per group
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * 64;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t bits = ((uint32_t) b[2 * j] | ((uint32_t) b[2 * j + 1] << 8)) << 16;
+            put(out, j, __uint_as_float(bits));
         }
     }
 }
@@ -193,6 +202,7 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
+    case 1: block_elems = 32; block_bytes = 64; return true;    // F16: raw 16-bit values, no scale
     case 2: block_elems = 32; block_bytes = 18; return true;
     case 6: block_elems = 32; block_bytes = 22; return true;
     case 7: block_elems = 32; block_bytes = 24; return true;
@@ -203,6 +213,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 13: block_elems = 256; block_bytes = 176; return true;
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
+    case 30: block_elems = 32; block_bytes = 64; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     default: return false;
     }
@@ -226,6 +237,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
     break
     switch (type) {
+    case 1: DEQUANT_CASE(1);
     case 2: DEQUANT_CASE(2);
     case 6: DEQUANT_CASE(6);
     case 7: DEQUANT_CASE(7);
@@ -236,6 +248,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 14: DEQUANT_CASE(14);
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
+    case 30: DEQUANT_CASE(30);
     case 42: DEQUANT_CASE(42);
     }
 #undef DEQUANT_CASE

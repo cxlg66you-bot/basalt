@@ -181,7 +181,9 @@ uint64_t budget_lend_room(uint64_t budget_bytes, uint64_t complement_bytes) {
 }
 
 uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budget_bytes, uint64_t complement_bytes) {
-    return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
+    (void) derived_roof;
+    (void) peer_start;
+    return budget_lend_room(budget_bytes, complement_bytes);
 }
 
 uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
@@ -312,8 +314,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         return false;
     }
     const std::string& path = experts.path;
-    uint64_t fsize = 0;
-    if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
+    auto file = experts.file ? experts.file : platform::OpenedFile::open(path);
+    if (!file) { err = "FileExpertSource: cannot open " + path; return false; }
+    const uint64_t fsize = file->size();
     // a whole file is exactly the experts; a section must be, and lie inside the file
     const uint64_t have = experts.bytes != 0 ? experts.bytes : fsize;
     if (have != want || experts.offset > fsize || have > fsize - experts.offset) {
@@ -331,12 +334,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     mo.bytes = want;
     mo.shared = true;
     std::string map_err;
-    auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
+    auto view_map = platform::MappedFile::open_ro_fd(file->fd(), path, &map_err, mo);
     if (!view_map) { err = "FileExpertSource: " + map_err; return false; }
-    // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
-    // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
-    // falls back to copying from the view.
-    fd_ = platform::open_fd_utf8(path);
+    file_ = std::move(file);
     path_ = path;
     view_ = std::move(*view_map);
     file_off_ = experts.offset;
@@ -430,8 +430,7 @@ void FileExpertSource::close() {
     file_us_.store(0);
     basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     view_.reset();
-    platform::close_fd(fd_);
-    fd_ = -1;
+    file_.reset();
     path_.clear();
     base_ = nullptr;
     blobs_ = 0;
@@ -563,12 +562,12 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
     const uint8_t* b = mapped_blob(layer, expert);
-    if (b == nullptr || fd_ < 0) return false;
+    if (b == nullptr || !file_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     // a blob held in RAM (the complement, or a staged exchange) is not read from the file
     if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
         return false;
-    fd = fd_;
+    fd = file_->fd();
     offset = file_off_ + (uint64_t) (b - base_);
     return true;
 }
@@ -710,20 +709,37 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
-    if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {
         const int r = detail::home_region_find(homes_, off, blob_bytes_at(layer, expert));
-        return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
+        return r >= 0 && homes_[(size_t) r].device != nullptr
+                   ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base)
+                   : nullptr;
     }
-    if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
-    return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
-        ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    if (off >= complement_bytes_)
+        return top_device_ != nullptr ? top_device_ + (size_t) (off - complement_bytes_) : nullptr;
+    if (!complement_slice_at_.empty())
+        return ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
+    return complement_device_ != nullptr ? complement_device_ + (size_t) off : nullptr;
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
-        return layer >= 0 && layer < n_layers_;
-    return device_alias(layer, 0) != nullptr;
+    if (layer < 0 || layer >= n_layers_) return false;
+    if (complement_ready_) {
+        if (complement_pinned_ && !unpinned_ && complement_host_ != nullptr) {
+            if (!complement_slice_at_.empty()) {
+                if (complement_slice_at_.size() == complement_slice_dev_.size()) {
+                    for (const uint8_t* dev : complement_slice_dev_)
+                        if (dev != nullptr) return true;
+                }
+            } else if (complement_device_ != nullptr) {
+                return true;
+            }
+        }
+        if (top_pinned_ && top_device_ != nullptr) return true;
+        for (const detail::HomeRegion& r : homes_)
+            if (r.pinned && r.device != nullptr) return true;
+    }
+    return false;
 }
 
 }  // namespace basalt::core

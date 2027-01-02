@@ -6,6 +6,7 @@
 //      still gets its native upload.
 //   2. A quantized key row (a shape-only row) + a Q8_0 source key: the key stays skipped and is served natively.
 //   3. index_code_bits on a missing row and a missing index.
+//   4. An F16 (type 1) attn_k projection: unquantized in the canonical table, served natively from the GGUF blocks.
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "basalt/models/builtin.hpp"
 #include "gguf_fixture.hpp"
@@ -50,6 +51,7 @@ struct TempDir {
 
 const char* KEY = "blk.1.ple_key.weight";
 const char* QKV = "blk.0.attn_qkv.weight";
+const char* ATTN_K = "blk.11.attn_k.weight";   // an F16 (type 1) attention projection
 constexpr uint64_t NE0 = 256, NE1 = 4;
 
 std::vector<fixture::Kv> arch_keys() {
@@ -61,18 +63,18 @@ std::vector<fixture::Kv> arch_keys() {
 
 // A shape-only quantized row (what the converter writes for a tensor the source tensors serve) and, with `bf16_key`,
 // the key as a raw BF16 row (index kind 4) in dense.bin.
-void write_pack(const fs::path& dir, bool bf16_key) {
+void write_pack(const fs::path& dir, bool raw16_row, const char* row_name = KEY, int row_kind = 4) {
     fs::create_directories(dir);
     const uint64_t key_bytes = NE0 * NE1 * 2;
-    std::string idx = "# align 256 pool " + std::to_string(bf16_key ? 2048 + 256 : 256) + " tensors 2\n";
+    std::string idx = "# align 256 pool " + std::to_string(raw16_row ? 2048 + 256 : 256) + " tensors 2\n";
     idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
-    if (bf16_key)
-        idx += std::string(KEY) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
-               " 256 4 0 0 1 0 0 0 0 0 0 0\n";
+    if (raw16_row)
+        idx += std::string(row_name) + " 0 " + std::to_string(row_kind) + " 0 " + std::to_string(key_bytes) +
+               " 256 " + std::to_string(key_bytes) + " 256 4 0 0 1 0 0 0 0 0 0 0\n";
     else
-        idx += std::string(KEY) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(row_name) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     std::ofstream(dir / "index.txt", std::ios::binary) << idx;
-    std::vector<char> bytes(bf16_key ? key_bytes : 16);
+    std::vector<char> bytes(raw16_row ? key_bytes : 16);
     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) fixture::pattern(9, i);
     std::ofstream(dir / "dense.bin", std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size());
 }
@@ -161,6 +163,46 @@ int main() {
         check(l.dense.tensor_count() == 2, "two native matrices");
     }
 
+    std::printf("2b. BF16 attention projection (type 30) served natively alongside Q8_0\n");
+    {
+        const char* ATTN_K = "blk.11.attn_k.weight";
+        const fs::path pack = tmp.path / "bf16_attn";
+        fs::create_directories(pack);
+        const uint64_t bf16_bytes = NE0 * NE1 * 2;
+        std::string idx = "# align 256 pool " + std::to_string(bf16_bytes + 256) + " tensors 2\n";
+        idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(ATTN_K) + " 0 4 0 " + std::to_string(bf16_bytes) + " 256 " + std::to_string(bf16_bytes) +
+               " 256 4 0 0 1 0 0 0 0 0 0 0\n";
+        std::ofstream(pack / "index.txt", std::ios::binary) << idx;
+        std::vector<char> dummy(bf16_bytes, 0);
+        std::ofstream(pack / "dense.bin", std::ios::binary).write(dummy.data(), (std::streamsize) dummy.size());
+
+        const std::string shard = (tmp.path / "bf16_attn.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 30, 5}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "BF16 attention projection loads natively " + l.err);
+        check(l.skip.count(ATTN_K) == 1, "BF16 attention projection is skipped from arena");
+        const auto* ak = l.wt.find(ATTN_K);
+        check(ak && !ak->resident && ak->native_data && ak->native_type == 30,
+              "BF16 attention projection attached with native_type 30");
+        check(l.dense.tensor_count() == 2, "two native matrices loaded (Q8_0 + BF16)");
+        if (ak && ak->native_data) {
+            std::vector<unsigned char> back(bf16_bytes);
+            cudaMemcpy(back.data(), ak->native_data, back.size(), cudaMemcpyDeviceToHost);
+            bool same = true;
+            for (size_t i = 0; i < back.size(); ++i) same = same && back[i] == fixture::pattern(5, i);
+            check(same, "native BF16 bytes match GGUF payload");
+        }
+        // A quantized GGUF tensor against an unquantized BF16 index row must still fail.
+        const std::string bad_shard = (tmp.path / "bf16_attn_bad.gguf").string();
+        fixture::write(bad_shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 8, 5}});
+        Loaded bad;
+        load(pack, bad_shard, bad, NativeDense::LoadRole::Optional);
+        check(!bad.ok && bad.err == std::string("native dense: incompatible matrix ") + ATTN_K,
+              "quantized GGUF tensor against BF16 index row is still refused");
+    }
+
     // Check the optional path first because a settings refusal lasts until process exit.
     {
         check(basalt::core::start_exit_code(1) == 1, "ordinary failures remain retryable");
@@ -189,6 +231,31 @@ int main() {
         std::set<std::string> skip{QKV};
         check(NativeDense::keep_unquantized_ple_key(pack_of(tmp.path / "none"), skip, err) && skip.size() == 1,
               "no key in the skip set: the index is not read");
+    }
+
+    std::printf("4. F16 attn_k projection: native, not refused\n");
+    {
+        const fs::path pack = tmp.path / "f16k";
+        write_pack(pack, true, ATTN_K, 5);   // an F16 (index kind 5) row for the attention projection
+        const std::string shard = (tmp.path / "f16k.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 1, 2}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "the pack with an F16 attn_k loads " + l.err);
+        check(l.skip.count(ATTN_K) == 1, "attn_k stays skipped for the arena");
+        const auto* k = l.wt.find(ATTN_K);
+        check(k && !k->quantized() && k->native_data && k->native_type == 1, "attn_k is served natively as F16");
+        const auto* q = l.wt.find(QKV);
+        check(q && q->native_data && q->native_type == 8, "qkv still served natively (Q8_0)");
+        check(l.dense.tensor_count() == 2, "two native matrices");
+
+        // An F16 (type 1) GGUF tensor against a BF16 (index kind 4) unquantized row must be refused.
+        const fs::path bad_pack = tmp.path / "f16k_bf16_idx";
+        write_pack(bad_pack, true, ATTN_K, 4);
+        Loaded bad;
+        load(bad_pack, shard, bad, NativeDense::LoadRole::Optional);
+        check(!bad.ok && bad.err == std::string("native dense: incompatible matrix ") + ATTN_K,
+              "F16 GGUF tensor against BF16 index row is refused");
     }
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);
